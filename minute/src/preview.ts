@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { cp, mkdir, rm } from "node:fs/promises";
@@ -283,6 +283,14 @@ function photoSkipReason(message: string): string {
 function killTree(child: ChildProcess) {
   livePreviews.delete(child);
   if (!child.pid) return;
+  if (process.platform === "win32") {
+    // Windows has no process groups, so detached children need a tree kill.
+    spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+    child.unref();
+    return;
+  }
   try {
     process.kill(-child.pid, "SIGTERM");
   } catch {

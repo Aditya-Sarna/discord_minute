@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { parse } from "yaml";
+import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import { overlayScratchPlayground } from "./scratch.js";
 import type { MinuteConfig, Playground, Run, Surface } from "./types.js";
@@ -71,11 +71,14 @@ export function configPath(): string {
   return resolve(process.env.MINUTE_CONFIG ?? "minute.config.yaml");
 }
 
+export function parseMinuteConfig(raw: string): MinuteConfig {
+  return schema.parse(parseYaml(raw)).minute;
+}
+
 export function loadConfig(): MinuteConfig {
   if (cached) return cached;
   const raw = readFileSync(configPath(), "utf8");
-  const parsed = schema.parse(parse(raw));
-  cached = parsed.minute;
+  cached = parseMinuteConfig(raw);
   return cached;
 }
 
