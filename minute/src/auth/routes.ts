@@ -1,0 +1,108 @@
+import type { FastifyInstance, FastifyReply } from "fastify";
+import { log } from "../logger.js";
+import {
+  DEVICE_COOKIE_NAME,
+  deviceCookieOptions,
+  SESSION_COOKIE_NAME,
+  sessionCookieOptions,
+} from "./device.js";
+import { AuthError, formatAuthError } from "./errors.js";
+import { loginWithPassword, verifyLoginOtp } from "./login-flow.js";
+import { resendOtpChallenge } from "./otp-resend-flow.js";
+import {
+  loginSchema,
+  parseWithSchema,
+  resendOtpSchema,
+  signupSchema,
+  verifyOtpSchema,
+} from "./schemas.js";
+import { logoutSession, requireSession } from "./session-flow.js";
+import { listUserDevices } from "./devices-flow.js";
+import { signupWithEmailPassword, verifySignupOtp } from "./signup-flow.js";
+import type { AuthDeps, AuthenticatedResult } from "./types.js";
+
+function setAuthCookies(
+  reply: FastifyReply,
+  deps: AuthDeps,
+  auth: AuthenticatedResult,
+): void {
+  reply.setCookie(
+    SESSION_COOKIE_NAME,
+    auth.sessionToken,
+    sessionCookieOptions(deps.config, auth.maxAgeSeconds),
+  );
+  reply.setCookie(DEVICE_COOKIE_NAME, auth.deviceId, deviceCookieOptions(deps.config));
+}
+
+/// @brief Registers authentication HTTP endpoints and scoped error formatting on Fastify.
+/// @param app Encapsulated Fastify instance for auth routes.
+/// @param deps Injected authentication dependencies.
+export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
+  app.setErrorHandler((err, req, reply) => {
+    if (err instanceof AuthError) {
+      return reply.code(err.status).send(formatAuthError(err));
+    }
+    log.error(
+      {
+        event: "auth.error.unhandled",
+        requestId: req.id,
+        errName: err instanceof Error ? err.name : "UnknownError",
+      },
+      "unhandled auth error",
+    );
+    return reply.code(500).send({
+      error: { code: "INTERNAL_ERROR", message: "Unexpected authentication error." },
+    });
+  });
+
+  app.post("/auth/signup", async (req, reply) => {
+    const input = parseWithSchema(signupSchema, req.body);
+    const challenge = await signupWithEmailPassword(deps, input, req.ip, req.id);
+    return reply.code(201).send(challenge);
+  });
+
+  app.post("/auth/signup/verify", async (req, reply) => {
+    const input = parseWithSchema(verifyOtpSchema, req.body);
+    const result = await verifySignupOtp(deps, input, req.cookies?.[DEVICE_COOKIE_NAME], req.id);
+    setAuthCookies(reply, deps, result);
+    return reply.code(200).send({ user: result.user });
+  });
+
+  app.post("/auth/otp/resend", async (req, reply) => {
+    const input = parseWithSchema(resendOtpSchema, req.body);
+    const challenge = await resendOtpChallenge(deps, input.challengeId, req.id);
+    return reply.code(200).send(challenge);
+  });
+
+  app.post("/auth/login", async (req, reply) => {
+    const input = parseWithSchema(loginSchema, req.body);
+    const challenge = await loginWithPassword(deps, input, req.ip, req.id);
+    return reply.code(200).send({ challengeId: challenge.challengeId });
+  });
+
+  app.post("/auth/login/verify", async (req, reply) => {
+    const input = parseWithSchema(verifyOtpSchema, req.body);
+    const result = await verifyLoginOtp(deps, input, req.cookies?.[DEVICE_COOKIE_NAME], req.id);
+    setAuthCookies(reply, deps, result);
+    return reply.code(200).send({ user: result.user });
+  });
+
+  app.post("/auth/logout", async (req, reply) => {
+    logoutSession(deps, req, reply);
+    return reply.code(200).send({ ok: true });
+  });
+
+  app.get("/auth/me", async (req, reply) => {
+    const { user } = requireSession(deps, req, reply);
+    return reply.code(200).send({
+      user: { id: user.id, username: user.username, email: user.email },
+    });
+  });
+
+  app.get("/auth/devices", async (req, reply) => {
+    const { user, session } = requireSession(deps, req, reply);
+    return reply.code(200).send({
+      devices: listUserDevices(deps, user.id, session.deviceId),
+    });
+  });
+}

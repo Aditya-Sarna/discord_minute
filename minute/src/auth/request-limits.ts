@@ -1,0 +1,39 @@
+import { createHash } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { withDbTransaction } from "./tx.js";
+
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const SIGNUP_WINDOW_MS = 60 * 60 * 1000;
+const LOGIN_MAX = 10;
+const SIGNUP_MAX = 10;
+
+/// @brief Authentication request limit categories stored in rate_events.
+export type AuthRequestKind = "login" | "signup";
+
+/// @brief Records an authentication request unless its source has exceeded its limit.
+/// @param db Open SQLite connection containing rate_events.
+/// @param kind Request category to limit.
+/// @param ip Request IP address, stored only as a SHA-256 digest.
+/// @param now Current epoch timestamp in milliseconds.
+/// @return True when the request is within the configured category limit.
+export function consumeAuthRequest(
+  db: DatabaseSync,
+  kind: AuthRequestKind,
+  ip: string,
+  now: number,
+): boolean {
+  const windowMs = kind === "login" ? LOGIN_WINDOW_MS : SIGNUP_WINDOW_MS;
+  const maxRequests = kind === "login" ? LOGIN_MAX : SIGNUP_MAX;
+  const key = `auth:${kind}:ip:${createHash("sha256").update(ip).digest("hex")}`;
+  const cutoff = now - windowMs;
+
+  return withDbTransaction(db, () => {
+    db.prepare("DELETE FROM rate_events WHERE key = ? AND ts < ?").run(key, cutoff);
+    const row = db
+      .prepare("SELECT COUNT(*) AS n FROM rate_events WHERE key = ? AND ts >= ?")
+      .get(key, cutoff) as { n: number };
+    if (row.n >= maxRequests) return false;
+    db.prepare("INSERT INTO rate_events (key, ts) VALUES (?, ?)").run(key, now);
+    return true;
+  });
+}
