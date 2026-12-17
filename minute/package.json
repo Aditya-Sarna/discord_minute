@@ -19,6 +19,8 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.52.0",
+    "@fastify/cookie": "11.1.5",
+    "@node-rs/argon2": "2.2.2",
     "@octokit/rest": "^21.1.1",
     "@octokit/webhooks": "^13.8.0",
     "@slack/bolt": "^5.1.0",
