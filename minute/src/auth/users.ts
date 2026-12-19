@@ -138,3 +138,35 @@ export function activateUserEmail(db: DatabaseSync, userId: string, now: number)
 export function deletePendingUser(db: DatabaseSync, userId: string): void {
   db.prepare("DELETE FROM users WHERE id = ? AND status = 'pending'").run(userId);
 }
+
+/// @brief Persists a username change for an active account.
+/// @param db Open SQLite database handle.
+/// @param userId Active user identifier.
+/// @param username Validated username.
+/// @param now Current epoch timestamp in milliseconds.
+/// @return Updated user record.
+/// @throws AuthError with USERNAME_TAKEN when another account owns the name.
+export function updateUsername(
+  db: DatabaseSync,
+  userId: string,
+  username: string,
+  now: number,
+): AuthUser {
+  try {
+    const result = db
+      .prepare("UPDATE users SET username = ?, updated_at = ? WHERE id = ? AND status = 'active'")
+      .run(username, now, userId);
+    if (result.changes !== 1) {
+      throw new AuthError("SESSION_REQUIRED", "Authentication required.");
+    }
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : "";
+    if (message.includes("users.username")) {
+      throw new AuthError("USERNAME_TAKEN", "That username is already taken.");
+    }
+    throw err;
+  }
+  const user = findUserById(db, userId);
+  if (!user) throw new AuthError("SESSION_REQUIRED", "Authentication required.");
+  return user;
+}

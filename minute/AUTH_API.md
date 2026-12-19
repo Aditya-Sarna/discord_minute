@@ -16,7 +16,10 @@ never creates a session until the code is accepted.
 | `POST /auth/login/verify` | `{ "challengeId": string, "code": "000000" }` | `200 { "user": { "id": string, "username": string, "email": string } }` and session/device cookies | `400 VALIDATION_ERROR`, `OTP_INVALID`, `OTP_EXPIRED`; `409 OTP_CONSUMED`; `429 OTP_ATTEMPTS_EXCEEDED`; `403 DEVICE_LIMIT_REACHED` |
 | `POST /auth/logout` | No body | `200 { "ok": true }`; revokes current session and clears cookies | `200` even when already signed out |
 | `GET /auth/me` | Session cookie | `200 { "user": { "id": string, "username": string, "email": string } }` | `401 SESSION_REQUIRED`, `SESSION_REVOKED`, `SESSION_EXPIRED` |
+| `PATCH /auth/me/username` | `{ "username": string }` and session cookie | `200 { "user": { "id": string, "username": string, "email": string } }` | `400 VALIDATION_ERROR`, `USERNAME_INVALID`; `401 SESSION_REQUIRED`, `SESSION_REVOKED`, `SESSION_EXPIRED`; `409 USERNAME_TAKEN` |
 | `GET /auth/devices` | Session cookie | `200 { "devices": [{ "deviceId": string, "createdAt": number, "lastSeenAt": number, "current": boolean }] }` | `401 SESSION_REQUIRED`, `SESSION_REVOKED`, `SESSION_EXPIRED` |
+| `GET /auth/oauth/:provider/start` | Provider path: `google` or `github` | `501 NOT_CONFIGURED` until provider credentials and callback handling are configured | `400 VALIDATION_ERROR`; `501 NOT_CONFIGURED` |
+| `GET /auth/oauth/:provider/callback` | Query `{ "code": string, "state": string }` | `501 NOT_CONFIGURED`; no session is created | `400 VALIDATION_ERROR`; `501 NOT_CONFIGURED` |
 
 The `minute_session` cookie is opaque, `HttpOnly`, `SameSite=Lax`, and secure
 outside local development. The `minute_device` cookie groups browser tabs as one
@@ -67,6 +70,62 @@ stronger product claims.
   to Slack and Discord and to link your existing channels. Nothing is linked
   yet, and your current Slack and Discord access is unchanged.”
 
-Username editing and OAuth start/callback are not implemented by this
-registration/login PR. Do not call those endpoints until a later PR exposes
-them.
+## Username editing and OAuth placeholders
+
+Username changes require a valid current session. Names are trimmed, 3–20
+characters, and limited to letters, digits, and underscores. Uniqueness is
+case-insensitive and enforced by SQLite. The account linking notice in section
+14.5 belongs in profile settings as well as signup.
+
+OAuth route shapes are reserved for Google and GitHub. Both currently return
+`NOT_CONFIGURED`; callback parameters are validated and no session or login
+challenge is issued. Do not offer these buttons until provider adapters,
+credentials, verified-email linking, state/PKCE validation, and the emailed
+login challenge are implemented.
+
+## Session policy
+
+The configured default device policy is `AUTH_DEVICE_LIMIT_MODE=evict_oldest`:
+completing login on a third device revokes the least recently active device and
+sends a notice email. Set it to `block` to reject the new device instead. This
+pending choice is isolated behind configuration for maintainer review. Session
+idle timeout and maximum age default to 30 and 90 days.
+
+## Auth screen UI/UX handoff
+
+- Use a centered, mobile-first column up to 400px wide, one primary action per
+  screen, and `Enter` to submit. Auth screens are light only with
+  `--background: #ffffff`.
+- Use self-hosted Minecraftia only after its license is verified. Use
+  `"Minecraftia", ui-monospace, monospace`, whole-number size multiples, and
+  check six-digit codes on phone and desktop. Keep long copy out of the pixel
+  font. Text contrast must be at least 4.5:1.
+- Dots Engine is limited to dot-matrix loaders, progress indicators, and status
+  marks. Follow its installation guide in the dashboard; it requires React 19
+  and ES2022 TypeScript libs. Confirm existing shadcn setup with frontend
+  contributors before adding it. Use the `radar`, `spinner`, `progress`,
+  `progressRing`, and `check` patterns for sending, verifying, password rules,
+  resend cooldown, and accepted-code states. Label each component accessibly,
+  pair it with visible text, and respect reduced motion.
+- Signup: visible email and password labels, password requirements checklist
+  and meter, plus the account linking notice. The default username is generated
+  by the backend; do not ask for it here.
+- Verify email and login code: one field with
+  `type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6"`.
+  Focus it on screen open, allow paste, show expiry, resend cooldown and
+  remaining attempts. Autofill is supported where available in Apple Mail and
+  Safari; Android suggestions are best effort; older iOS and desktop require
+  manual entry. Do not use WebOTP.
+- Login: use `autocomplete="username"` and
+  `autocomplete="current-password"`. Unknown usernames and incorrect
+  passwords share one message.
+- Session notices: idle expiry says “You were signed out after 30 days of
+  inactivity.” Max-age expiry says “For your security, please sign in again.”
+  A device-limit eviction explains that another device signed in and this
+  device was signed out.
+- Every field has a visible label and associated error text via
+  `aria-describedby`; keep keyboard focus visible, support keyboard-only use,
+  and never use color alone to show status.
+- Show the notice: “Your Minute account email will later be used to sign you in
+  to Slack and Discord and to link your existing channels. Nothing is linked
+  yet, and your current Slack and Discord access is unchanged.”

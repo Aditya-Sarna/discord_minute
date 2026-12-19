@@ -687,3 +687,50 @@ test("deviceLimitMode=block rejects 3rd device and generated usernames retry on 
     await h.close();
   }
 });
+
+test("signed-in users can update and persist their username; OAuth routes stay unconfigured", async () => {
+  const h = await createHarness();
+  try {
+    const signup = await h.app.inject({
+      method: "POST",
+      url: "/auth/signup",
+      payload: { email: "profile@example.com", password: "lantern-meadow-9" },
+    });
+    const verified = await h.app.inject({
+      method: "POST",
+      url: "/auth/signup/verify",
+      payload: { challengeId: signup.json().challengeId, code: extractOtp(h.email.sent[0]!.textBody) },
+    });
+    const cookies = cookieMap(verified);
+    const cookie = cookieHeader(cookies);
+    const changed = await h.app.inject({
+      method: "PATCH",
+      url: "/auth/me/username",
+      headers: { cookie },
+      payload: { username: "profile_editor" },
+    });
+    assert.equal(changed.statusCode, 200);
+    assert.equal(changed.json().user.username, "profile_editor");
+
+    const current = await h.app.inject({ method: "GET", url: "/auth/me", headers: { cookie } });
+    assert.equal(current.json().user.username, "profile_editor");
+    const invalid = await h.app.inject({
+      method: "PATCH",
+      url: "/auth/me/username",
+      headers: { cookie },
+      payload: { username: "no spaces" },
+    });
+    assert.equal(invalid.json().error.code, "USERNAME_INVALID");
+
+    for (const path of ["start", "callback"]) {
+      const oauth = await h.app.inject({
+        method: "GET",
+        url: `/auth/oauth/google/${path}${path === "callback" ? "?code=test&state=test" : ""}`,
+      });
+      assert.equal(oauth.statusCode, 501);
+      assert.equal(oauth.json().error.code, "NOT_CONFIGURED");
+    }
+  } finally {
+    await h.close();
+  }
+});

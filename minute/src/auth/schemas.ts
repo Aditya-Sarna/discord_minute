@@ -45,6 +45,18 @@ export const updateUsernameSchema = z.object({
 /// @brief Validated username update payload.
 export type UpdateUsernameInput = z.infer<typeof updateUsernameSchema>;
 
+/// @brief OAuth provider name accepted by authentication routes.
+export const oauthProviderSchema = z.enum(["google", "github"]);
+
+/// @brief Validated OAuth provider name.
+export type OAuthProviderName = z.infer<typeof oauthProviderSchema>;
+
+/// @brief Request query schema for OAuth callback parameters.
+export const oauthCallbackSchema = z.object({
+  code: z.string().min(1),
+  state: z.string().min(1),
+});
+
 /// @brief Parses unknown input against a Zod schema at the request boundary.
 /// @param schema Zod schema to validate against.
 /// @param input Raw request payload.
