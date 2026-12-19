@@ -10,6 +10,7 @@ import { slackAdapter } from "./surfaces/slack.js";
 import { startJobs } from "./jobs.js";
 import { recoverStuckJobs, stopWorker, inflightCount } from "./queue.js";
 import { registerGithubWebhook } from "./webhooks.js";
+import { authPlugin } from "./auth/index.js";
 import { overviewPayload, runsPayload } from "./overview.js";
 import { githubWriteOk } from "./github.js";
 import { llmConfigured, llmBackend, ollamaUp, ollamaModel } from "./llm.js";
@@ -147,6 +148,7 @@ async function main() {
     return runsPayload();
   });
   registerGithubWebhook(http);
+  await http.register(authPlugin);
 
   http.post("/interactions", async (req, reply) => {
     const publicKey = process.env.DISCORD_PUBLIC_KEY;
