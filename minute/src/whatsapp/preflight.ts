@@ -51,6 +51,20 @@ export function checkPilot(env: NodeJS.ProcessEnv, db?: DatabaseSync) {
   return { ok: !missing.length && !problems.length, missing, problems };
 }
 
+/** Use the host's own validator when the auth plugin is installed. Loading its
+ * config alone avoids initializing routes, transports or a writable database. */
+export async function invalidHostAuth(env: NodeJS.ProcessEnv) {
+  const extension = import.meta.url.endsWith(".ts") ? "ts" : "js";
+  if (!existsSync(new URL(`../auth/index.${extension}`, import.meta.url))) return false;
+  try {
+    const { loadAuthConfig } = await import(new URL(`../auth/config.${extension}`, import.meta.url).href);
+    loadAuthConfig(env);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 /** Inspect PATH without executing a package manager or running project scripts. */
 export function missingPreviewNpm(env: NodeJS.ProcessEnv) {
   const projects = loadConfig().playgrounds.filter(p => !env.WHATSAPP_PLAYGROUND_ID || p.id === env.WHATSAPP_PLAYGROUND_ID);
@@ -76,6 +90,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const missingHost = ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_SIGNING_SECRET", "GITHUB_TOKEN"]
       .filter(key => !process.env[key]?.trim());
     if (!llmConfigured()) missingHost.push("Minute model configuration");
+    if (await invalidHostAuth(process.env)) missingHost.push("Minute auth configuration (check AUTH_OTP_SECRET and email settings)");
     if (!existsSync(chromium.executablePath())) missingHost.push("Playwright Chromium");
     if (missingPreviewNpm(process.env)) missingHost.push("npm");
     const ok = operator && pilot.ok && !missingHost.length;

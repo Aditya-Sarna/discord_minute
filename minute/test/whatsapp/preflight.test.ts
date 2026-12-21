@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { checkPilot, missingPreviewNpm } from "../../src/whatsapp/preflight.js";
+import { checkPilot, invalidHostAuth, missingPreviewNpm } from "../../src/whatsapp/preflight.js";
 import { config, fixture } from "./fixture.js";
 
 const env = {
@@ -20,6 +20,14 @@ test("offline pilot checks verify the endpoint and do not run workers, write dat
   assert.equal(checkPilot({ ...env, WHATSAPP_PHONE_NUMBER_ID: "777" }, db).ok, false);
   assert.equal(checkPilot(env).ok, false);
   assert.equal(changes(), before);
+  assert.equal(http.mock.callCount(), 0);
+});
+
+test("preflight validates optional host auth settings without starting the plugin", async t => {
+  const http = t.mock.method(globalThis, "fetch", async () => { throw new Error("Unexpected network access"); });
+  const installed = existsSync(new URL("../../src/auth/index.ts", import.meta.url));
+  assert.equal(await invalidHostAuth({ NODE_ENV: "production", AUTH_OTP_SECRET: "short" }), installed);
+  assert.equal(await invalidHostAuth({ NODE_ENV: "test", AUTH_EMAIL_MODE: "memory" }), false);
   assert.equal(http.mock.callCount(), 0);
 });
 
