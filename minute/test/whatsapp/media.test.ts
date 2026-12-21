@@ -116,6 +116,18 @@ test("voice cannot approve a preview, a spoken STOP opts out, and pending media 
   assert.equal(db.prepare("SELECT 1 FROM wa_outbox WHERE state='pending'").get(), undefined);
 });
 
+test("a redundant START preserves media processing and a real STOP expires the confirmation", async t => {
+  const { db, deliver, enroll } = fixture(t, enabled);
+  await enroll();
+  await deliver(message("start", "START", 2), audio("voice"), message("repeat", "START", 6));
+  await processMedia(db, pilot, async () => "Make the heading blue");
+  assert.equal(db.prepare("SELECT state FROM wa_media").get()?.state, "confirm");
+  await deliver(message("stop", "STOP", 7), message("resume", "START", 8));
+  const media = db.prepare("SELECT state, encrypted, digest FROM wa_media").get();
+  assert.deepEqual({ ...media }, { state: "expired", encrypted: null, digest: null });
+  assert.equal(db.prepare("SELECT 1 FROM wa_outbox WHERE state='pending'").get(), undefined);
+});
+
 test("disabled media never reserves a download", async t => {
   const { db, deliver, enroll } = fixture(t);
   await enroll();
