@@ -8,6 +8,7 @@ import { inboundConsent, preferenceFor } from "./consent.js";
 import { acceptReceipt, startRequest } from "./events.js";
 import { routeReply } from "./routing.js";
 import { deliveryStatus } from "./outbox.js";
+import { recordGithubCallback } from "./outcomes.js";
 import { audit, endpointId, identityKeys, redeemInvitation, senderTag, type Destination, type IdentityKeys } from "./identity.js";
 
 const route = "/webhooks/whatsapp";
@@ -108,16 +109,22 @@ function handleMessage(db: DatabaseSync, settings: Settings, message: Message, c
       scope: { ...playground, endpointId: endpoint }, sender, lookupKey: keys.lookup,
       providerMs, receiptId: receipt.id, encryption: keys.encryption, text: body ?? "",
     };
-    if (!body) return { decision: "unsupported" };
     if (message.context != null) {
       const quote = z.object({
         id: z.string(), forwarded: z.literal(false).optional(), frequently_forwarded: z.literal(false).optional(),
       }).safeParse(message.context);
       if (!quote.success) return { decision: "unsupported" };
-      return routeReply(db, { ...input, quoted: quote.data.id }, now);
+      const quoted = quote.data.id;
+      if (body) return routeReply(db, { ...input, quoted }, now);
+      const kind = list ? "list" : "button";
+      const id = list ?? button;
+      if (message.type !== "interactive" || !id || (list && button) ||
+          (message.interactive?.type && message.interactive.type !== kind + "_reply")) return { decision: "unsupported" };
+      return routeReply(db, { ...input, quoted, control: { kind, id } }, now);
     }
+    if (!body) return { decision: "unsupported" };
     const request = body.match(/^new\s+([\s\S]+)$/i);
-    if (!request) return { decision: "unsupported" };
+    if (!request) return routeReply(db, input, now);
     return startRequest(db, { ...input, text: request[1] }, now);
   }, now);
 }
@@ -170,7 +177,9 @@ function validSignature(raw: Buffer, header: string | string[] | undefined, secr
 export function registerWhatsAppWebhook(app: FastifyInstance, db: DatabaseSync, env = process.env) {
   const secret = env.WHATSAPP_APP_SECRET?.trim();
   const verifyToken = env.WHATSAPP_WEBHOOK_VERIFY_TOKEN?.trim();
+  const githubSecret = env.WHATSAPP_GITHUB_WEBHOOK_SECRET?.trim();
   if (!secret && !verifyToken) return;
+  if (githubSecret && [secret, verifyToken].includes(githubSecret)) throw new Error("Use a separate GitHub callback secret");
   const destination = {
     appId: env.WHATSAPP_APP_ID ?? "", wabaId: env.WHATSAPP_WABA_ID ?? "",
     phoneNumberId: env.WHATSAPP_PHONE_NUMBER_ID ?? "",
@@ -194,6 +203,34 @@ export function registerWhatsAppWebhook(app: FastifyInstance, db: DatabaseSync, 
     receiver.removeAllContentTypeParsers();
     receiver.addContentTypeParser("application/json", { parseAs: "buffer", bodyLimit: maxBodyBytes },
       (_request, raw, done) => done(null, raw));
+
+    if (githubSecret && settings.playground) {
+      const scope = settings.playground;
+      receiver.post<{ Body: Buffer }>(route + "/github", async (request, reply) => {
+        if (!Buffer.isBuffer(request.body) || !validSignature(request.body, request.headers["x-hub-signature-256"], githubSecret)) {
+          return reply.code(401).send();
+        }
+        const delivery = request.headers["x-github-delivery"];
+        const event = request.headers["x-github-event"];
+        if (typeof delivery !== "string" || !/^[\w-]{1,128}$/.test(delivery) || typeof event !== "string") {
+          return reply.code(400).send();
+        }
+        let payload: unknown;
+        try {
+          payload = JSON.parse(decoder.decode(request.body));
+        } catch {
+          return reply.code(400).send();
+        }
+        try {
+          const endpoint = endpointId(db, destination);
+          if (!endpoint) return reply.code(503).send();
+          recordGithubCallback(db, { ...scope, endpointId: endpoint }, delivery, event, payload);
+          return { ok: true };
+        } catch {
+          return reply.code(503).send();
+        }
+      });
+    }
 
     receiver.get<{ Querystring: Record<string, unknown> }>(route, async (request, reply) => {
       const query = request.query;

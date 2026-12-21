@@ -21,7 +21,7 @@ function clip(value: string, limit: number) {
 
 export function previewContent(revision: number, view: View, summary: string, prNumber?: number): Content {
   const title = `Preview ${revision} · ${view}${prNumber ? ` · #${prNumber}` : ""}`;
-  const instructions = "Reply to this image with an edit, MOBILE, or RESEND.";
+  const instructions = "Reply to this image with an edit, MOBILE, RESEND, or APPROVE to confirm this version for engineering review.";
   return { view, text: `${title}\n${clip(summary || "Change ready", 800)}\n\n${instructions}` };
 }
 

@@ -237,6 +237,22 @@ const deliverySchema = `
   CREATE INDEX wa_notification_limit ON wa_notifications(contact_id, reserved_ms);
 `;
 
+const outcomeSchema = `
+  ALTER TABLE wa_runs ADD COLUMN check_after_ms INTEGER NOT NULL DEFAULT 0;
+  CREATE TABLE wa_github_receipts (
+    delivery TEXT PRIMARY KEY NOT NULL,
+    run_id TEXT NOT NULL REFERENCES wa_runs(run_id),
+    received_ms INTEGER NOT NULL
+  );
+  CREATE TABLE wa_outcomes (
+    run_id TEXT PRIMARY KEY NOT NULL,
+    revision INTEGER NOT NULL,
+    outcome TEXT NOT NULL CHECK(outcome IN ('merged','closed','changes_requested')),
+    recorded_ms INTEGER NOT NULL,
+    FOREIGN KEY (run_id, revision) REFERENCES wa_revisions(run_id, revision)
+  );
+`;
+
 export function immediate<T>(db: DatabaseSync, action: () => T): T {
   db.exec("BEGIN IMMEDIATE");
   try {
@@ -253,7 +269,7 @@ export function migrateWhatsApp(db: DatabaseSync): void {
   immediate(db, () => {
     db.exec("CREATE TABLE IF NOT EXISTS wa_schema_versions (version INTEGER PRIMARY KEY, applied_ms INTEGER NOT NULL)");
     const versions = db.prepare("SELECT version FROM wa_schema_versions ORDER BY version").all();
-    const migrations = [schema, consentSchema, payloadSchema, routingSchema, deliverySchema];
+    const migrations = [schema, consentSchema, payloadSchema, routingSchema, deliverySchema, outcomeSchema];
     if (versions.length > migrations.length || versions.some((row, i) => row.version !== i + 1)) {
       throw new Error("Unsupported WhatsApp schema version");
     }

@@ -57,6 +57,9 @@ test("version 1 upgrades keep opt-outs and prevent old opt-ins from reversing th
   db.exec(`
     DROP TABLE wa_consent_events;
     DROP INDEX wa_pending_stops;
+    DROP TABLE wa_outcomes;
+    DROP TABLE wa_github_receipts;
+    ALTER TABLE wa_runs DROP COLUMN check_after_ms;
     DROP TABLE wa_notifications;
     DROP INDEX wa_callback_id;
     ALTER TABLE wa_outbox DROP COLUMN created_ms;

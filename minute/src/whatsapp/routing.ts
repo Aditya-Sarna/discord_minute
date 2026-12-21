@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { clampRequest, LIMITS } from "../limits.js";
 import { enqueue } from "../queue.js";
@@ -7,13 +8,75 @@ import { parseTurn } from "../turns.js";
 import { previewContent, queueContent } from "./adapter.js";
 import { hasStopReview } from "./consent.js";
 import { authorizeRun, type RequesterInput } from "./events.js";
-import { resolveRequester } from "./identity.js";
+import { audit, resolveRequester, seal, unseal } from "./identity.js";
 
 type Reply = RequesterInput & {
-  receiptId: string; encryption: Buffer; text: string; quoted: string;
+  receiptId: string; encryption: Buffer; text: string; quoted?: string;
+  control?: { kind: "button" | "list"; id: string };
 };
 type Owner = NonNullable<ReturnType<typeof authorizeRun>>;
 type Result = { decision: string; jobId?: string };
+type Action = "select" | "approve" | "close";
+type Binding = { runId: string; revision: number; version: number; source: string };
+type Candidate = Binding & { number: number; summary: string };
+const lifetime = 15 * 60_000;
+const token = () => randomBytes(24).toString("base64url");
+export const actionDigest = (value: string) => createHash("sha256").update(value).digest();
+
+function saveAction(db: DatabaseSync, id: string, prompt: string, action: Action, choice: Binding, expires: number) {
+  db.prepare(`
+    INSERT INTO wa_actions(digest, outbox_id, run_id, revision, action, expires_ms, run_version, source_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(actionDigest(id), prompt, choice.runId, choice.revision, action, expires, choice.version, choice.source);
+}
+
+function summary(text: string, max: number) {
+  return text.replace(/\s+/g, " ").trim().slice(0, max).replace(/[\uD800-\uDBFF]$/, "");
+}
+
+function promptAllowed(db: DatabaseSync, memberId: string) {
+  return takeToken("prompt:whatsapp:" + memberId, LIMITS.iteratesPerUserHour, db);
+}
+
+function confirm(db: DatabaseSync, input: Reply, owner: Owner, source: string, action: "approve" | "close", now: number) {
+  const { run, requester, revision, version } = owner;
+  if (action === "approve" && db.prepare("SELECT 1 FROM wa_approvals WHERE run_id = ? AND revision = ?")
+    .get(run.id, revision)) return { decision: "already_reviewed" };
+  if (!run.prNumber || !promptAllowed(db, requester.memberId)) return { decision: "unavailable" };
+  const id = token();
+  const question = action === "approve"
+    ? "Send this exact version to engineering for review? Engineering decides whether to merge."
+    : "Close this request in Minute? The GitHub draft will remain open.";
+  const prompt = queueContent(db, input.encryption, {
+    runId: run.id, grantId: requester.grantId, revision, effectKey: "confirm/" + input.receiptId,
+  }, {
+    text: `#${run.prNumber} · Preview ${revision}\n${summary(run.lastSummary ?? "", 300)}\n\n${question}\nExpires in 15 minutes.`,
+    controls: { button: { id, title: action === "approve" ? "Approve preview" : "Close request" } },
+  });
+  saveAction(db, id, prompt, action, { runId: run.id, revision, version, source }, now + lifetime);
+  return { decision: "confirmation" };
+}
+
+function choose(db: DatabaseSync, input: Reply, grantId: string, memberId: string,
+  choices: Candidate[], feedback: string, page: number, now: number) {
+  if (!promptAllowed(db, memberId)) return { decision: "rate_limited" };
+  const rows = choices.slice(0, 10).map(choice => ({
+    id: token(), title: `#${choice.number} · v${choice.revision}`, description: summary(choice.summary, 72) || "Preview",
+  }));
+  const instruction = feedback === "RESEND" ? "Choose a preview to see it again." :
+    `Which request is this for?\n“${summary(feedback, 300)}”`;
+  const next = choices.length > 10 ? ` Send REQUESTS ${page + 1} to browse more previews.` : "";
+  const prompt = queueContent(db, input.encryption, { grantId, effectKey: `select/${input.receiptId}` as const }, {
+    text: `${instruction}\nYou can also reply to an image directly. This list expires in 15 minutes.${next}`,
+    controls: { rows },
+  });
+  const expires = now + lifetime;
+  db.prepare("INSERT INTO wa_selections(outbox_id, encrypted, expires_ms) VALUES (?, ?, ?)")
+    .run(prompt, seal(["selection", prompt, grantId], feedback, input.encryption), expires);
+  rows.forEach((row, index) => saveAction(db, row.id, prompt, "select", choices[index], expires));
+  return { decision: "selection" };
+}
+
 function ready(db: DatabaseSync, owner: Owner) {
   return !owner.activeJobId && owner.run.status === "proof" && owner.revision > 0 &&
     !db.prepare("SELECT 1 FROM wa_approvals WHERE run_id = ? AND revision = ? AND handoff <> 'blocked'")
@@ -33,7 +96,7 @@ export function feedbackKind(text: string) {
   return "edit";
 }
 
-function claim(db: DatabaseSync, owner: Owner, type: "iterate", payload: unknown) {
+function claim(db: DatabaseSync, owner: Owner, type: "iterate" | "handoff", payload: unknown) {
   const { run, version, revision } = owner;
   const jobId = enqueue(type, run.id, payload, 0, db);
   const claimed = db.prepare(`
@@ -60,29 +123,136 @@ function feedback(db: DatabaseSync, input: Reply, owner: Owner, text: string): R
   return { decision: "resend" };
 }
 
+function applyControl(db: DatabaseSync, input: Reply, grantId: string, now: number): Result {
+  const control = input.control;
+  if (!control || !input.quoted || !/^[\w-]{32}$/.test(control.id)) return { decision: "invalid_action" };
+  const hash = actionDigest(control.id);
+  const choice = db.prepare(`
+    SELECT a.outbox_id, a.run_id, a.action, a.revision, a.run_version, s.encrypted, v.commit_sha, p.mode
+    FROM wa_actions a JOIN wa_outbox o ON o.id = a.outbox_id
+    JOIN wa_outbox p ON p.id = a.source_id AND p.run_id = a.run_id AND p.revision = a.revision
+    JOIN wa_revisions v ON v.run_id = a.run_id AND v.revision = a.revision
+    LEFT JOIN wa_selections s ON s.outbox_id = o.id
+    WHERE a.digest = ? AND a.used_event_id IS NULL AND a.expires_ms > ?
+      AND o.endpoint_id = ? AND o.grant_id = ? AND o.wamid = ? AND o.state = 'accepted'
+      AND p.grant_id = o.grant_id AND p.endpoint_id = o.endpoint_id AND p.state = 'accepted'
+      AND (p.effect_key GLOB 'proof/*' OR p.effect_key GLOB 'resend/*')
+      AND NOT EXISTS (SELECT 1 FROM wa_events e WHERE e.kind = 'status:failed'
+        AND e.endpoint_id = o.endpoint_id AND e.wamid IN (o.wamid, p.wamid))
+      AND ((a.action = 'select' AND o.run_id IS NULL AND o.effect_key GLOB 'select/*' AND s.expires_ms > ?)
+        OR (a.action IN ('approve','close') AND p.mode = 'session' AND o.run_id = a.run_id AND o.revision = a.revision
+          AND o.effect_key GLOB 'confirm/*'))
+  `).get(hash, now, input.scope.endpointId, grantId, input.quoted, now);
+  if (!choice || (control.kind === "list") !== (choice.action === "select")) return { decision: "invalid_action" };
+  const runId = String(choice.run_id);
+  const owner = authorizeRun(db, { ...input, runId }, now);
+  if (!owner || owner.version !== choice.run_version || owner.revision !== choice.revision || !ready(db, owner)) {
+    return { decision: "stale_action" };
+  }
+  const { run, revision, requester } = owner;
+  const prompt = String(choice.outbox_id);
+  const consumed = db.prepare(`UPDATE wa_actions SET used_event_id = ?
+    WHERE digest = ? AND used_event_id IS NULL AND expires_ms > ?`).run(input.receiptId, hash, now);
+  if (!consumed.changes) return { decision: "invalid_action" };
+  db.prepare("UPDATE wa_actions SET expires_ms = 0 WHERE outbox_id = ? AND used_event_id IS NULL").run(prompt);
+  if (choice.action === "select") {
+    const text = unseal(["selection", prompt, grantId], choice.encrypted as Uint8Array, input.encryption);
+    db.prepare("DELETE FROM wa_selections WHERE outbox_id = ?").run(prompt);
+    if (choice.mode === "template" && !["desktop", "mobile"].includes(feedbackKind(text))) return { decision: "invalid_action" };
+    const result = feedback(db, input, owner, text);
+    audit(db, now, requester.memberId, "select", runId, result.decision, "prompt_choice");
+    return result;
+  }
+  if (choice.action === "close") {
+    db.prepare("UPDATE wa_runs SET version = version + 1, closed_ms = ? WHERE run_id = ? AND version = ?")
+      .run(now, runId, owner.version);
+    saveRun({ ...run, status: "exited", exitReason: "requester_closed" }, db);
+    queueContent(db, input.encryption, { grantId, runId, effectKey: "exit/" + input.receiptId },
+      { text: `Request #${run.prNumber} is closed in Minute.` });
+    audit(db, now, requester.memberId, "close", runId, "closed", "requester_closed");
+    return { decision: "closed" };
+  }
+  if (!run.prNumber || !/^[0-9a-f]{40}$/.test(String(choice.commit_sha)) ||
+      db.prepare("SELECT 1 FROM wa_approvals WHERE run_id = ? AND revision = ?").get(runId, revision)) {
+    return { decision: "unavailable" };
+  }
+  db.prepare(`INSERT INTO wa_approvals(run_id, revision, event_id, approved_ms, handoff)
+    VALUES (?, ?, ?, ?, 'pending')`).run(runId, revision, input.receiptId, now);
+  audit(db, now, requester.memberId, "approve", runId, "pending", `revision_${revision}`);
+  return claim(db, owner, "handoff", {
+    version: owner.version + 1, revision, prNumber: run.prNumber, sha: choice.commit_sha, phase: "verify",
+  });
+}
+
+/** Runs inside acceptReceipt. A bad quote or control never falls through to another request. */
 export function routeReply(db: DatabaseSync, input: Reply, now = Date.now()): Result {
   const { scope, sender, lookupKey, providerMs } = input;
   const requester = resolveRequester(db, scope, sender, lookupKey, providerMs, now);
   if (!requester || requester.consent !== "allowed" || providerMs <= (requester.consentMs ?? 0) ||
       hasStopReview(db, scope.endpointId)) return { decision: "denied" };
-  const { grantId } = requester;
+  const { grantId, memberId } = requester;
+  if (input.control) return applyControl(db, input, grantId, now);
   const text = clampRequest(input.text);
   const kind = feedbackKind(text);
-  const quoted = db.prepare(`
-    SELECT id, run_id, revision, effect_key, mode FROM wa_outbox o
-    WHERE endpoint_id = ? AND grant_id = ? AND wamid = ? AND state = 'accepted' AND revision IS NOT NULL
-      AND (effect_key GLOB 'proof/*' OR effect_key GLOB 'resend/*' OR effect_key GLOB 'recovery/*')
-      AND NOT EXISTS (SELECT 1 FROM wa_events e WHERE e.endpoint_id = o.endpoint_id
-        AND e.kind = 'status:failed' AND e.wamid = o.wamid)
-  `).get(scope.endpointId, grantId, input.quoted);
-  if (!quoted) return { decision: "unknown_quote" };
-  const owner = authorizeRun(db, { ...input, runId: String(quoted.run_id) }, now);
-  if (!owner) return { decision: "denied" };
-  if (owner.revision !== quoted.revision) return { decision: "stale_preview" };
-  if (!ready(db, owner)) return { decision: "busy" };
-  if ((quoted.mode === "template" || String(quoted.effect_key).startsWith("recovery/")) &&
-      kind !== "desktop" && kind !== "mobile") {
-    return { decision: "unsupported" };
+  if (input.quoted !== undefined) {
+    const quoted = db.prepare(`
+      SELECT id, run_id, revision, effect_key, mode FROM wa_outbox o
+      WHERE endpoint_id = ? AND grant_id = ? AND wamid = ? AND state = 'accepted' AND revision IS NOT NULL
+        AND (effect_key GLOB 'proof/*' OR effect_key GLOB 'resend/*' OR effect_key GLOB 'recovery/*')
+        AND NOT EXISTS (SELECT 1 FROM wa_events e WHERE e.endpoint_id = o.endpoint_id
+          AND e.kind = 'status:failed' AND e.wamid = o.wamid)
+    `).get(scope.endpointId, grantId, input.quoted);
+    if (!quoted) return { decision: "unknown_quote" };
+    const owner = authorizeRun(db, { ...input, runId: String(quoted.run_id) }, now);
+    if (!owner) return { decision: "denied" };
+    if (owner.revision !== quoted.revision) return { decision: "stale_preview" };
+    if (!ready(db, owner)) return { decision: "busy" };
+    if ((quoted.mode === "template" || String(quoted.effect_key).startsWith("recovery/")) &&
+        kind !== "desktop" && kind !== "mobile") {
+      return { decision: "unsupported" };
+    }
+    if (kind === "approve" || kind === "close") {
+      return confirm(db, input, owner, String(quoted.id), kind, now);
+    }
+    return feedback(db, input, owner, text);
   }
-  return feedback(db, input, owner, text);
+
+  const browse = text.match(/^requests(?:\s+([1-9]\d{0,3}))?$/i);
+  if (!browse && (kind === "unsupported" || kind === "close")) return { decision: "unsupported" };
+  const page = Number(browse?.[1] ?? 1);
+  // Count busy requests and ones closed after this message was written, even if only one is editable.
+  const live = db.prepare(`
+    SELECT count(*) AS n FROM wa_runs r JOIN runs s ON s.id = r.run_id
+    WHERE r.grant_id = ? AND (r.closed_ms >= ? OR (r.closed_ms IS NULL AND
+      (s.status IN ('classifying','working','proof') OR (s.status = 'handed_off' AND s.updated_at >= ?))))
+  `).get(grantId, providerMs, new Date(providerMs).toISOString());
+  const candidates = db.prepare(`
+    SELECT r.run_id AS runId, r.version, r.revision, r.pr_number AS number,
+      p.id AS source, p.updated_ms AS sent
+    FROM wa_runs r JOIN runs s ON s.id = r.run_id
+    JOIN wa_outbox p ON p.id = (
+      SELECT o.id FROM wa_outbox o WHERE o.run_id = r.run_id AND o.revision = r.revision
+        AND o.grant_id = r.grant_id AND o.endpoint_id = ? AND o.state = 'accepted'
+        AND (o.mode = 'session' OR ? = 1)
+        AND (o.effect_key GLOB 'proof/*' OR o.effect_key GLOB 'resend/*')
+        AND NOT EXISTS (SELECT 1 FROM wa_events e WHERE e.kind = 'status:failed'
+          AND e.endpoint_id = o.endpoint_id AND e.wamid = o.wamid)
+      ORDER BY o.updated_ms DESC, o.rowid DESC LIMIT 1
+    )
+    WHERE r.grant_id = ? AND r.repo_id = ? AND r.active_job_id IS NULL AND r.closed_ms IS NULL
+      AND s.surface = 'whatsapp' AND s.status = 'proof' AND r.pr_number IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM wa_approvals a WHERE a.run_id = r.run_id
+        AND a.revision = r.revision AND a.handoff <> 'blocked')
+    ORDER BY r.pr_number DESC LIMIT 11 OFFSET ?
+  `).all(scope.endpointId, browse || kind === "mobile" || kind === "desktop" || kind === "approve" ? 1 : 0,
+    grantId, scope.repoId, (page - 1) * 10) as (Binding & { number: number; sent: number })[];
+  const choices = candidates.flatMap(candidate => {
+    const owner = authorizeRun(db, { ...input, runId: candidate.runId }, now);
+    return owner && ready(db, owner) ? [{ ...candidate, owner, summary: owner.run.lastSummary ?? "" }] : [];
+  });
+  if (!choices.length) return { decision: "no_preview" };
+  if (!browse && kind !== "approve" && live?.n === 1 && choices.length === 1 && providerMs >= choices[0].sent) {
+    return feedback(db, input, choices[0].owner, text);
+  }
+  return choose(db, input, grantId, memberId, choices, browse || kind === "approve" ? "RESEND" : text, page, now);
 }
