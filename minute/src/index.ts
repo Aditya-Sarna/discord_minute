@@ -149,8 +149,8 @@ async function main() {
     if (!allowInternal(req)) return reply.code(401).send({ ok: false });
     return runsPayload();
   });
-  registerGithubWebhook(http);
   registerWhatsAppWebhook(http, db);
+  registerGithubWebhook(http);
 
   http.post("/interactions", async (req, reply) => {
     const publicKey = process.env.DISCORD_PUBLIC_KEY;
