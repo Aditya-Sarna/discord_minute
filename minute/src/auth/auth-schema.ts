@@ -6,12 +6,13 @@ export function initAuthSchema(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
-      username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      username TEXT UNIQUE COLLATE NOCASE,
       email TEXT NOT NULL UNIQUE CHECK (email = lower(email)),
       email_verified_at INTEGER,
       status TEXT NOT NULL CHECK (status IN ('pending', 'active')),
       created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL
+      updated_at INTEGER NOT NULL,
+      username_changed_at INTEGER
     );
 
     CREATE TABLE IF NOT EXISTS credentials (
@@ -22,7 +23,7 @@ export function initAuthSchema(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS otp_challenges (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      purpose TEXT NOT NULL CHECK (purpose IN ('signup', 'login')),
+      purpose TEXT NOT NULL CHECK (purpose IN ('signup', 'login', 'reset')),
       code_hmac TEXT NOT NULL,
       expires_at INTEGER NOT NULL,
       attempts INTEGER NOT NULL DEFAULT 0,
@@ -54,9 +55,36 @@ export function initAuthSchema(db: DatabaseSync): void {
       provider_user_id TEXT NOT NULL,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       email_verified INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL DEFAULT (unixepoch() * 1000),
       PRIMARY KEY (provider, provider_user_id)
     );
     CREATE INDEX IF NOT EXISTS idx_oauth_identities_user
       ON oauth_identities(user_id);
   `);
+  const usernameColumn = db.prepare("PRAGMA table_info(users)").all() as Array<{ name: string; notnull: number }>;
+  if (usernameColumn.find((column) => column.name === "username")?.notnull === 1) {
+    db.exec("PRAGMA foreign_keys = OFF");
+    db.exec(`
+      CREATE TABLE users_migrated (
+        id TEXT PRIMARY KEY, username TEXT UNIQUE COLLATE NOCASE,
+        email TEXT NOT NULL UNIQUE CHECK (email = lower(email)),
+        email_verified_at INTEGER, status TEXT NOT NULL CHECK (status IN ('pending', 'active')),
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, username_changed_at INTEGER
+      );
+      INSERT INTO users_migrated (id, username, email, email_verified_at, status, created_at, updated_at)
+        SELECT id, CASE WHEN status = 'pending' THEN NULL ELSE username END, email, email_verified_at, status, created_at, updated_at FROM users;
+      DROP TABLE users;
+      ALTER TABLE users_migrated RENAME TO users;
+      PRAGMA foreign_keys = ON;
+    `);
+  }
+  const userColumns = db.prepare("PRAGMA table_info(users)").all() as Array<{ name: string }>;
+  if (!userColumns.some((column) => column.name === "username_changed_at")) {
+    db.exec("ALTER TABLE users ADD COLUMN username_changed_at INTEGER");
+  }
+  const oauthColumns = db.prepare("PRAGMA table_info(oauth_identities)").all() as Array<{ name: string }>;
+  if (!oauthColumns.some((column) => column.name === "created_at")) {
+    db.exec("ALTER TABLE oauth_identities ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0");
+    db.exec("UPDATE oauth_identities SET created_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000 WHERE created_at = 0");
+  }
 }

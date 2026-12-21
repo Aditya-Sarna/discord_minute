@@ -37,6 +37,7 @@ export async function createAuthenticatedSession(
   deviceIdFromCookie: string | undefined,
   requestId: string,
 ): Promise<AuthenticatedResult> {
+  if (!user.username) throw new AuthError("OTP_INVALID", "Invalid verification code.");
   const now = deps.now();
   const deviceId =
     deviceIdFromCookie && /^[A-Za-z0-9_-]{22}$/.test(deviceIdFromCookie)
@@ -74,7 +75,7 @@ export async function createAuthenticatedSession(
     user: { id: user.id, username: user.username, email: user.email },
     sessionToken,
     deviceId,
-    maxAgeSeconds: deps.config.idleTimeoutDays * 24 * 60 * 60,
+    maxAgeSeconds: deps.config.maxSessionDays * 24 * 60 * 60,
   };
 }
 
@@ -94,6 +95,7 @@ export function requireSession(deps: AuthDeps, req: FastifyRequest, reply: Fasti
   }
 
   const { session, user } = found;
+  if (!user.username) throw new AuthError("SESSION_REQUIRED", "Authentication required.");
   const now = deps.now();
   if (session.revokedAt !== null) {
     reply.clearCookie(SESSION_COOKIE_NAME, clearCookieOptions(deps.config));

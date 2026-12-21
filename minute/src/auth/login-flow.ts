@@ -6,7 +6,7 @@ import { consumeAuthRequest } from "./request-limits.js";
 import type { LoginInput, VerifyOtpInput } from "./schemas.js";
 import { createAuthenticatedSession } from "./session-flow.js";
 import type { AuthDeps, AuthenticatedResult, ChallengeIssued } from "./types.js";
-import { findLoginCandidateByUsername, findUserById } from "./users.js";
+import { findLoginCandidateByIdentifier, findUserById } from "./users.js";
 
 const DUMMY_ARGON2_HASH =
   "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -23,10 +23,10 @@ export async function loginWithPassword(
   ip: string,
   requestId: string,
 ): Promise<ChallengeIssued> {
-  if (!consumeAuthRequest(deps.db, "login", ip, deps.now())) {
+  const candidate = findLoginCandidateByIdentifier(deps.db, input.identifier);
+  if (!consumeAuthRequest(deps.db, "login", ip, deps.now(), candidate?.user.id ?? input.identifier)) {
     throw new AuthError("AUTH_RATE_LIMITED", "Too many login attempts. Try again later.");
   }
-  const candidate = findLoginCandidateByUsername(deps.db, input.username);
   if (!candidate) {
     await verifyPassword(DUMMY_ARGON2_HASH, input.password);
     log.warn({ event: "auth.login.failed", requestId }, "login failed");

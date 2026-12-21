@@ -21,19 +21,21 @@ export function consumeAuthRequest(
   kind: AuthRequestKind,
   ip: string,
   now: number,
+  accountIdentifier?: string,
 ): boolean {
   const windowMs = kind === "login" ? LOGIN_WINDOW_MS : SIGNUP_WINDOW_MS;
   const maxRequests = kind === "login" ? LOGIN_MAX : SIGNUP_MAX;
-  const key = `auth:${kind}:ip:${createHash("sha256").update(ip).digest("hex")}`;
+  const keys = [`auth:${kind}:ip:${createHash("sha256").update(ip).digest("hex")}`];
+  if (kind === "login" && accountIdentifier) keys.push(`auth:login:account:${createHash("sha256").update(accountIdentifier.trim().toLowerCase()).digest("hex")}`);
   const cutoff = now - windowMs;
 
   return withDbTransaction(db, () => {
-    db.prepare("DELETE FROM rate_events WHERE key = ? AND ts < ?").run(key, cutoff);
-    const row = db
-      .prepare("SELECT COUNT(*) AS n FROM rate_events WHERE key = ? AND ts >= ?")
-      .get(key, cutoff) as { n: number };
-    if (row.n >= maxRequests) return false;
-    db.prepare("INSERT INTO rate_events (key, ts) VALUES (?, ?)").run(key, now);
+    for (const key of keys) {
+      db.prepare("DELETE FROM rate_events WHERE key = ? AND ts < ?").run(key, cutoff);
+      const row = db.prepare("SELECT COUNT(*) AS n FROM rate_events WHERE key = ? AND ts >= ?").get(key, cutoff) as { n: number };
+      if (row.n >= (key.includes(":account:") ? 5 : maxRequests)) return false;
+    }
+    for (const key of keys) db.prepare("INSERT INTO rate_events (key, ts) VALUES (?, ?)").run(key, now);
     return true;
   });
 }

@@ -7,7 +7,7 @@ import { closeDb, resetDbForTests } from "../src/db.js";
 import { log } from "../src/logger.js";
 import { loadAuthConfig } from "../src/auth/config.js";
 import { AuthError, formatAuthError } from "../src/auth/errors.js";
-import { parseWithSchema, signupSchema, verifyOtpSchema } from "../src/auth/schemas.js";
+import { loginSchema, parseWithSchema, signupSchema, verifyOtpSchema } from "../src/auth/schemas.js";
 import { assertPasswordRules, evaluatePasswordRules } from "../src/auth/password-rules.js";
 import { hashPassword, verifyPassword } from "../src/auth/password.js";
 import { HibpBreachChecker, InMemoryBreachChecker } from "../src/auth/breach-check.js";
@@ -145,14 +145,14 @@ test("schemas and AuthError formatting", () => {
     password: "alpha1234",
   });
   assert.equal(parsed.email, "user@example.com");
-  assert.equal(parsed.username, undefined);
+  assert.equal("username" in parsed, false);
 
-  const withName = parseWithSchema(signupSchema, {
+  const login = parseWithSchema(loginSchema, {
     email: "user@example.com",
     password: "alpha1234",
-    username: "custom_name",
+    identifier: "user@example.com",
   });
-  assert.equal(withName.username, "custom_name");
+  assert.equal(login.identifier, "user@example.com");
 
   assert.throws(
     () => parseWithSchema(verifyOtpSchema, { challengeId: "c1", code: "abc" }),

@@ -24,7 +24,7 @@ export class ConsoleEmailSender implements EmailSender {
   public async send(
     to: string,
     subject: string,
-    _textBody: string,
+    textBody: string,
     _htmlBody: string,
   ): Promise<void> {
     if (this.nodeEnv === "production" || process.env.NODE_ENV === "production") {
@@ -32,6 +32,7 @@ export class ConsoleEmailSender implements EmailSender {
     }
     const at = to.indexOf("@");
     const domain = at >= 0 ? to.slice(at + 1) : "unknown";
-    log.info({ event: "auth.email.console", domain, subject }, "dev email dispatched");
+    const code = this.nodeEnv === "development" ? textBody.match(/\b\d{6}\b/)?.[0] : undefined;
+    log.info({ event: "auth.email.console", domain, subject, ...(code ? { verificationCode: code } : {}) }, "dev email dispatched");
   }
 }

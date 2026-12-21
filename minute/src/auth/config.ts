@@ -26,7 +26,11 @@ const authEnvSchema = z.object({
   AUTH_IDLE_TIMEOUT_DAYS: intFromEnv(30),
   AUTH_MAX_SESSION_DAYS: intFromEnv(90),
   AUTH_MAX_DEVICES: intFromEnv(2),
-  AUTH_DEVICE_LIMIT_MODE: z.enum(["evict_oldest", "block"]).default("evict_oldest"),
+  AUTH_DEVICE_LIMIT_MODE: z.enum(["evict_oldest", "block"]).default("block"),
+  GOOGLE_CLIENT_ID: z.string().default(""),
+  GOOGLE_CLIENT_SECRET: z.string().default(""),
+  GITHUB_CLIENT_ID: z.string().default(""),
+  GITHUB_CLIENT_SECRET: z.string().default(""),
   AUTH_BREACH_FAIL_OPEN: boolFromEnv(true),
   AUTH_HIBP_ENABLED: boolFromEnv(true),
   AUTH_COOKIE_SAMESITE: z.enum(["lax", "strict", "none"]).default("lax"),
@@ -49,6 +53,10 @@ export type AuthConfig = {
   maxSessionDays: number;
   maxDevices: number;
   deviceLimitMode: "evict_oldest" | "block";
+  googleClientId: string;
+  googleClientSecret: string;
+  githubClientId: string;
+  githubClientSecret: string;
   breachFailOpen: boolean;
   hibpEnabled: boolean;
   cookieSameSite: "lax" | "strict" | "none";
@@ -66,10 +74,12 @@ export type AuthConfig = {
 export function loadAuthConfig(env: NodeJS.ProcessEnv = process.env): AuthConfig {
   const parsed = authEnvSchema.parse(env);
   const isProd = parsed.NODE_ENV === "production";
+  const isLocalEnv = env.NODE_ENV === "development" || env.NODE_ENV === "test";
 
   if (isProd && parsed.AUTH_OTP_SECRET.length < 32) {
     throw new Error("AUTH_OTP_SECRET must be at least 32 characters in production");
   }
+  if (!parsed.AUTH_OTP_SECRET && !isLocalEnv) throw new Error("AUTH_OTP_SECRET is required unless NODE_ENV is explicitly development or test");
   if (parsed.AUTH_EMAIL_MODE === "brevo" && !parsed.BREVO_API_KEY) {
     throw new Error("BREVO_API_KEY is required when AUTH_EMAIL_MODE=brevo");
   }
@@ -97,6 +107,10 @@ export function loadAuthConfig(env: NodeJS.ProcessEnv = process.env): AuthConfig
     maxSessionDays: parsed.AUTH_MAX_SESSION_DAYS,
     maxDevices: parsed.AUTH_MAX_DEVICES,
     deviceLimitMode: parsed.AUTH_DEVICE_LIMIT_MODE,
+    googleClientId: parsed.GOOGLE_CLIENT_ID,
+    googleClientSecret: parsed.GOOGLE_CLIENT_SECRET,
+    githubClientId: parsed.GITHUB_CLIENT_ID,
+    githubClientSecret: parsed.GITHUB_CLIENT_SECRET,
     breachFailOpen: parsed.AUTH_BREACH_FAIL_OPEN,
     hibpEnabled: parsed.AUTH_HIBP_ENABLED,
     cookieSameSite: parsed.AUTH_COOKIE_SAMESITE,

@@ -114,7 +114,7 @@ async function main() {
   }
 
   const port = Number(process.env.PORT || 8787);
-  const http = Fastify({ logger: false });
+  const http = Fastify({ logger: false, trustProxy: process.env.FASTIFY_TRUST_PROXY ?? "127.0.0.1" });
   http.get("/health", async () => ({ ok: true }));
   http.get("/ready", async (_req, reply) => {
     try {

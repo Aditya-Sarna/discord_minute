@@ -11,14 +11,19 @@ import { loginWithPassword, verifyLoginOtp } from "./login-flow.js";
 import { resendOtpChallenge } from "./otp-resend-flow.js";
 import {
   loginSchema,
+  oauthCallbackSchema,
+  oauthProviderSchema,
   parseWithSchema,
   resendOtpSchema,
   signupSchema,
+  updateUsernameSchema,
   verifyOtpSchema,
 } from "./schemas.js";
 import { logoutSession, requireSession } from "./session-flow.js";
 import { listUserDevices } from "./devices-flow.js";
 import { signupWithEmailPassword, verifySignupOtp } from "./signup-flow.js";
+import { assertValidUsername } from "./username.js";
+import { updateUsername } from "./users.js";
 import type { AuthDeps, AuthenticatedResult } from "./types.js";
 
 function setAuthCookies(
@@ -104,5 +109,33 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
     return reply.code(200).send({
       devices: listUserDevices(deps, user.id, session.deviceId),
     });
+  });
+  app.patch("/auth/me/username", async (req, reply) => {
+    const input = parseWithSchema(updateUsernameSchema, req.body);
+    const { user } = requireSession(deps, req, reply);
+    const username = assertValidUsername(input.username);
+    const updated = updateUsername(deps.db, user.id, username, deps.now());
+    return reply.code(200).send({
+      user: { id: updated.id, username: updated.username, email: updated.email },
+    });
+  });
+
+  app.get("/auth/oauth/:provider/start", async (req, reply) => {
+    const provider = parseWithSchema(oauthProviderSchema, (req.params as { provider?: unknown }).provider);
+    const configured = provider === "google"
+      ? Boolean(deps.config.googleClientId && deps.config.googleClientSecret)
+      : Boolean(deps.config.githubClientId && deps.config.githubClientSecret);
+    if (configured) throw new AuthError("OAUTH_FAILED", "OAuth sign-in is not available yet.");
+    throw new AuthError("NOT_CONFIGURED", "This sign-in provider is not configured.");
+  });
+
+  app.get("/auth/oauth/:provider/callback", async (req, reply) => {
+    const provider = parseWithSchema(oauthProviderSchema, (req.params as { provider?: unknown }).provider);
+    parseWithSchema(oauthCallbackSchema, req.query);
+    const configured = provider === "google"
+      ? Boolean(deps.config.googleClientId && deps.config.googleClientSecret)
+      : Boolean(deps.config.githubClientId && deps.config.githubClientSecret);
+    if (configured) throw new AuthError("OAUTH_FAILED", "OAuth sign-in is not available yet.");
+    throw new AuthError("NOT_CONFIGURED", "This sign-in provider is not configured.");
   });
 }

@@ -11,12 +11,12 @@ import type { AuthDeps, AuthenticatedResult, ChallengeIssued } from "./types.js"
 import {
   activateUserEmail,
   createPendingUserWithCredential,
+  deleteExpiredPendingUsers,
   deletePendingUser,
+  emailExists,
   type AuthUser,
 } from "./users.js";
-import { assertValidUsername, generateDefaultUsername } from "./username.js";
-
-const MAX_USERNAME_RETRIES = 5;
+import { generateDefaultUsername } from "./username.js";
 
 async function checkPasswordBreach(deps: AuthDeps, password: string, requestId: string): Promise<void> {
   if (!deps.config.hibpEnabled) return;
@@ -45,40 +45,11 @@ function insertPendingUser(
   deps: AuthDeps,
   email: string,
   passwordHash: string,
-  requestedUsername?: string,
 ): AuthUser {
   const userId = deps.randomBytes(16).toString("base64url");
   const now = deps.now();
 
-  if (requestedUsername !== undefined) {
-    const valid = assertValidUsername(requestedUsername);
-    return createPendingUserWithCredential(deps.db, {
-      id: userId,
-      username: valid,
-      email,
-      passwordHash,
-      now,
-    });
-  }
-
-  for (let attempt = 0; attempt < MAX_USERNAME_RETRIES; attempt++) {
-    const candidate = generateDefaultUsername(deps.randomInt);
-    try {
-      return createPendingUserWithCredential(deps.db, {
-        id: userId,
-        username: candidate,
-        email,
-        passwordHash,
-        now,
-      });
-    } catch (err: unknown) {
-      if (err instanceof AuthError && err.code === "USERNAME_TAKEN") {
-        continue;
-      }
-      throw err;
-    }
-  }
-  throw new AuthError("INTERNAL_ERROR", "Could not allocate a unique default username.");
+  return createPendingUserWithCredential(deps.db, { id: userId, email, passwordHash, now });
 }
 
 /// @brief Creates a pending user, stores Argon2id credentials, and emails a signup OTP code.
@@ -96,11 +67,26 @@ export async function signupWithEmailPassword(
     throw new AuthError("AUTH_RATE_LIMITED", "Too many signup attempts. Try again later.");
   }
   const email = normalizeEmail(input.email);
+  deleteExpiredPendingUsers(deps.db, deps.now() - 24 * 60 * 60 * 1000);
   assertPasswordRules(input.password);
   await checkPasswordBreach(deps, input.password, requestId);
 
+  if (emailExists(deps.db, email)) {
+    await deps.emailSender.send(email, "Minute signup request", "A signup was requested for this address. If this was you, use your existing account or contact support.", "<p>A signup was requested for this address. If this was you, use your existing account or contact support.</p>");
+    return { challengeId: deps.randomBytes(24).toString("base64url"), expiresAt: deps.now() + deps.config.otpTtlMinutes * 60_000 };
+  }
+
   const passwordHash = await hashPassword(input.password);
-  const user = insertPendingUser(deps, email, passwordHash, input.username);
+  let user: AuthUser;
+  try {
+    user = insertPendingUser(deps, email, passwordHash);
+  } catch (err: unknown) {
+    if (err instanceof AuthError && err.code === "EMAIL_TAKEN") {
+      await deps.emailSender.send(email, "Minute signup request", "A signup was requested for this address. If this was you, use your existing account or contact support.", "<p>A signup was requested for this address. If this was you, use your existing account or contact support.</p>");
+      return { challengeId: deps.randomBytes(24).toString("base64url"), expiresAt: deps.now() + deps.config.otpTtlMinutes * 60_000 };
+    }
+    throw err;
+  }
   log.info({ event: "auth.signup.created", requestId, userId: user.id }, "signup created");
 
   try {
@@ -124,7 +110,15 @@ export async function verifySignupOtp(
   requestId: string,
 ): Promise<AuthenticatedResult> {
   const challenge = verifyChallengeCode(deps, input.challengeId, input.code, "signup", requestId);
-  const user = activateUserEmail(deps.db, challenge.userId, deps.now());
+  let user: AuthUser | undefined;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    try {
+      user = activateUserEmail(deps.db, challenge.userId, deps.now(), generateDefaultUsername(deps.randomInt));
+      break;
+    } catch (err: unknown) {
+      if (!(err instanceof Error) || !err.message.includes("users.username")) throw err;
+    }
+  }
   if (!user) {
     throw new AuthError("OTP_INVALID", "Invalid verification code.");
   }
