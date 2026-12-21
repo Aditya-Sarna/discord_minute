@@ -6,13 +6,14 @@ import { activeRecipient, type Pilot } from "./access.js";
 import { whatsappAdapter } from "./adapter.js";
 import { hasStopReview } from "./consent.js";
 import { authorizeRun } from "./events.js";
-import { endpointId } from "./identity.js";
-import { buildPreview, type Preview } from "./preview.js";
+import { audit, endpointId, seal, unseal, type Scope } from "./identity.js";
+import { buildPreview, publishedPreview, type Candidate, type Preview } from "./preview.js";
 import { immediate } from "./schema.js";
 
 type Work = {
   id: string; runId: string; grantId: string; version: number; revision: number;
   type: "start" | "iterate"; payload: string; providerMs: number; previousSha: string | null;
+  attempts: number; candidate: Uint8Array | null; sha: string | null; proofKey: string | null;
 };
 
 function pick(db: DatabaseSync, pilot: Pilot) {
@@ -21,11 +22,13 @@ function pick(db: DatabaseSync, pilot: Pilot) {
   return immediate(db, () => {
     const work = db.prepare(`
       SELECT j.id, j.run_id AS runId, j.type, j.payload, r.grant_id AS grantId,
-        r.version, r.revision, v.commit_sha AS previousSha, e.provider_ms AS providerMs
+        r.version, r.revision, v.commit_sha AS previousSha, e.provider_ms AS providerMs, j.attempts,
+        p.encrypted AS candidate, p.commit_sha AS sha, p.proof_key AS proofKey
       FROM jobs j JOIN wa_runs r ON r.active_job_id = j.id AND r.run_id = j.run_id
       JOIN wa_events e ON e.job_id = j.id AND e.kind = 'inbound'
       JOIN wa_grants g ON g.id = r.grant_id
       LEFT JOIN wa_revisions v ON v.run_id = r.run_id AND v.revision = r.revision
+      LEFT JOIN wa_publications p ON p.job_id = j.id AND p.run_id = r.run_id
       WHERE j.status = 'queued' AND j.type IN ('start','iterate') AND j.available_at <= ?
         AND e.endpoint_id = ? AND g.playground_id = ? AND r.repo_id = ?
       ORDER BY j.created_at, j.rowid LIMIT 1
@@ -50,6 +53,37 @@ function authorized(db: DatabaseSync, pilot: Pilot, work: Work) {
 
 type Claim = Pick<Work, "id" | "runId" | "version" | "revision">;
 
+function publicationContext(work: Work) {
+  return ["publication", work.id, work.runId, work.grantId, String(work.version), String(work.revision)];
+}
+
+function recoverPublication(db: DatabaseSync, work: Claim, retry: boolean) {
+  const state = retry ? "checking" : "unknown";
+  db.prepare("UPDATE wa_publications SET state = ? WHERE job_id = ?").run(state, work.id);
+  db.prepare(`UPDATE jobs SET status = ?, available_at = ?, error = ? WHERE id = ?`)
+    .run(retry ? "queued" : "failed", Date.now() + 30_000, "publication_" + state, work.id);
+  db.prepare(`UPDATE wa_outbox SET state = 'suppressed', payload_ref = NULL, updated_ms = ?
+    WHERE run_id = ? AND effect_key = ? AND state = 'pending'`).run(Date.now(), work.runId, "status/" + work.id);
+  if (!retry) audit(db, Date.now(), null, "preview", work.runId, "held", "publication_unknown");
+}
+
+/** After an operator checks the draft, permit another read-back of the same job only. */
+export function recheckPublication(db: DatabaseSync, scope: Scope, runId: string, operator: string) {
+  return immediate(db, () => {
+    const job = db.prepare(`
+      SELECT j.id FROM wa_publications p JOIN wa_runs r ON r.run_id = p.run_id AND r.active_job_id = p.job_id
+      JOIN jobs j ON j.id = p.job_id AND j.run_id = r.run_id
+      JOIN wa_grants g ON g.id = r.grant_id JOIN wa_bindings b ON b.id = g.binding_id
+      WHERE p.run_id = ? AND p.state = 'unknown' AND j.status = 'failed' AND r.closed_ms IS NULL
+        AND b.endpoint_id = ? AND g.playground_id = ? AND r.repo_id = ?
+    `).get(runId, scope.endpointId, scope.playgroundId, scope.repoId);
+    if (!job) throw new Error("No unresolved WhatsApp publication in scope");
+    db.prepare("UPDATE wa_publications SET state = 'checking' WHERE job_id = ?").run(job.id);
+    db.prepare("UPDATE jobs SET status = 'queued', available_at = ? WHERE id = ?").run(Date.now(), job.id);
+    audit(db, Date.now(), operator, "preview", runId, "queued", "publication_recheck");
+  });
+}
+
 function release(db: DatabaseSync, work: Claim, run: Run, revision: number, error?: string) {
   const closed = run.status === "exited" || run.status === "refused";
   const result = db.prepare(`
@@ -66,12 +100,21 @@ function release(db: DatabaseSync, work: Claim, run: Run, revision: number, erro
 }
 
 function abandon(db: DatabaseSync, work: Claim, reason: "inactive" | "interrupted") {
-  const row = db.prepare(`SELECT s.data FROM runs s JOIN wa_runs r ON r.run_id = s.id
+  const row = db.prepare(`SELECT s.data, r.pr_number FROM runs s JOIN wa_runs r ON r.run_id = s.id
     WHERE r.run_id = ? AND r.version = ? AND r.active_job_id = ? AND r.closed_ms IS NULL
       AND s.surface = 'whatsapp'`).get(work.runId, work.version, work.id);
   if (row) {
-    const run = JSON.parse(String(row.data)) as Run;
-    if (run.id !== work.runId || run.surface !== "whatsapp") throw new Error("Invalid interrupted preview");
+    let run: Run | undefined;
+    try {
+      run = JSON.parse(String(row.data)) as Run;
+    } catch {
+      // Preserve the inconsistent record for review without blocking other requests on startup.
+    }
+    if (!run || run.id !== work.runId || run.surface !== "whatsapp" || (run.prNumber ?? null) !== row.pr_number) {
+      db.prepare("UPDATE jobs SET status = 'failed', error = 'invalid_run', payload = '{}' WHERE id = ?").run(work.id);
+      audit(db, Date.now(), null, "preview", work.runId, "held", "invalid_run");
+      return;
+    }
     run.status = work.revision ? "proof" : "exited";
     release(db, work, run, work.revision, reason);
     return;
@@ -81,7 +124,7 @@ function abandon(db: DatabaseSync, work: Claim, reason: "inactive" | "interrupte
     WHERE run_id = ? AND active_job_id = ? AND closed_ms IS NOT NULL`).run(work.runId, work.id);
 }
 
-// A crash can fall between a push and publication. Never replay that job automatically.
+// Resume only the read-back of a checkpointed write. A build without a checkpoint is abandoned.
 export function recoverPreviewJobs(db: DatabaseSync) {
   immediate(db, () => {
     const interrupted = db.prepare(`
@@ -90,7 +133,11 @@ export function recoverPreviewJobs(db: DatabaseSync) {
       JOIN runs s ON s.id = r.run_id AND s.surface = 'whatsapp'
       WHERE j.type IN ('start','iterate') AND j.status = 'running'
     `).all() as Claim[];
-    for (const row of interrupted) abandon(db, row, "interrupted");
+    for (const row of interrupted) {
+      if (db.prepare("SELECT 1 FROM wa_publications WHERE job_id = ?").get(row.id)) {
+        db.prepare("UPDATE jobs SET status = 'queued', available_at = ? WHERE id = ?").run(Date.now(), row.id);
+      } else abandon(db, row, "interrupted");
+    }
   });
 }
 
@@ -98,10 +145,17 @@ export async function workOnce(db: DatabaseSync, pilot: Pilot, build = buildPrev
   const work = pick(db, pilot);
   if (!work) return;
   const deadline = Date.now() + LIMITS.jobTimeoutMs;
+  let finished = false;
   const target = { runId: work.runId, grantId: work.grantId, effectKey: work.id };
   const guard = () => {
-    if (Date.now() >= deadline || !authorized(db, pilot, work)) throw new Error("Expired WhatsApp job");
+    if (finished || Date.now() >= deadline || !authorized(db, pilot, work)) throw new Error("Expired WhatsApp job");
   };
+  const checkpoint = (candidate: Candidate) => immediate(db, () => {
+    guard();
+    const encrypted = seal(publicationContext(work), JSON.stringify(candidate), pilot.keys.encryption);
+    db.prepare(`INSERT INTO wa_publications(job_id, run_id, commit_sha, proof_key, encrypted, state, created_ms)
+      VALUES (?, ?, ?, ?, ?, 'checking', ?)`).run(work.id, work.runId, candidate.sha, candidate.key, encrypted, Date.now());
+  });
   let preview: Preview | undefined;
   let failed = false;
   let text = "";
@@ -111,10 +165,19 @@ export async function workOnce(db: DatabaseSync, pilot: Pilot, build = buildPrev
     if (!run) throw new Error("Inactive WhatsApp job");
     text = work.type === "start" ? run.request : JSON.parse(work.payload).text;
     if (typeof text !== "string" || !text.trim()) throw new Error("Empty WhatsApp job");
-    const chat = whatsappAdapter(db, pilot.keys.encryption, target);
-    await chat.postOrUpdateStatus(`Preparing preview ${work.revision + 1}…`);
+    let task: Promise<Preview | undefined>;
+    if (work.candidate) {
+      const saved = JSON.parse(unseal(publicationContext(work), work.candidate, pilot.keys.encryption)) as Candidate;
+      if (saved.key !== work.proofKey || saved.sha !== work.sha) throw new Error("Publication mismatch");
+      task = publishedPreview(pilot, run, saved);
+    } else {
+      const chat = whatsappAdapter(db, pilot.keys.encryption, target);
+      await chat.postOrUpdateStatus(`Preparing preview ${work.revision + 1}…`);
+      guard();
+      task = build({ pilot, run, text, guard, checkpoint, previousSha: work.previousSha ?? undefined });
+    }
     preview = await Promise.race([
-      build({ pilot, run, text, guard, previousSha: work.previousSha ?? undefined }),
+      task,
       new Promise<never>((_, reject) => {
         timeout = setTimeout(() => reject(new Error("WhatsApp preview timeout")), LIMITS.jobTimeoutMs);
       }),
@@ -123,11 +186,17 @@ export async function workOnce(db: DatabaseSync, pilot: Pilot, build = buildPrev
   } catch {
     failed = true;
   } finally {
+    finished = true;
     clearTimeout(timeout);
   }
 
   immediate(db, () => {
     const run = authorized(db, pilot, work);
+    const publication = db.prepare("SELECT commit_sha, proof_key FROM wa_publications WHERE job_id = ?").get(work.id);
+    if (publication && (!run || failed || !preview || publication.commit_sha !== preview.sha ||
+        publication.proof_key !== preview.key)) {
+      return recoverPublication(db, work, Boolean(run) && work.attempts < 3);
+    }
     if (!run) return abandon(db, work, "inactive");
     if (failed || !preview) {
       run.status = work.revision ? "proof" : failed ? "exited" : "refused";
@@ -139,6 +208,7 @@ export async function workOnce(db: DatabaseSync, pilot: Pilot, build = buildPrev
       return;
     }
     const revision = work.revision + 1;
+    db.prepare("DELETE FROM wa_publications WHERE job_id = ?").run(work.id);
     db.prepare("INSERT INTO wa_revisions (run_id, revision, commit_sha, proof_key, created_ms) VALUES (?, ?, ?, ?, ?)")
       .run(work.runId, revision, preview.sha, preview.key, Date.now());
     run.status = "proof";

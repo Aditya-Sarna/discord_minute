@@ -99,7 +99,7 @@ function settle(db: DatabaseSync, pilot: Pilot, work: Work, intent: Intent | und
       const now = new Date().toISOString();
       db.prepare(`UPDATE runs SET status = 'proof', updated_at = ?,
         data = json_set(data, '$.status', 'proof', '$.updatedAt', ?)
-        WHERE id = ? AND surface = 'whatsapp' AND status = 'working'`).run(now, now, work.runId);
+        WHERE id = ? AND surface = 'whatsapp' AND status = 'working' AND json_valid(data)`).run(now, now, work.runId);
     }
     return;
   }
@@ -120,9 +120,14 @@ function settle(db: DatabaseSync, pilot: Pilot, work: Work, intent: Intent | und
 export async function handoffOnce(db: DatabaseSync, pilot: Pilot, connect = handoffRepository) {
   const work = pick(db, pilot);
   if (!work) return;
-  const intent = intentSchema.safeParse(JSON.parse(work.payload)).data;
+  let intent: Intent | undefined;
+  try {
+    intent = intentSchema.safeParse(JSON.parse(work.payload)).data;
+  } catch {
+    // Malformed persisted input must not leave this job running across every restart.
+  }
   const finish = (result: Outcome) => immediate(db, () => settle(db, pilot, work, intent, result));
-  if (!intent) return finish("blocked");
+  if (!intent) return finish("unknown");
   const uncertain = () => intent.phase === "verify" ? "blocked" : "unknown";
   const current = () => authorized(db, pilot, work, intent);
   if (!current()) return finish(uncertain());

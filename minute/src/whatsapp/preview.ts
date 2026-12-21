@@ -1,25 +1,65 @@
 import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { isAbsolute, relative, sep } from "node:path";
 import { simpleGit } from "simple-git";
 import { applySmallestChange } from "../agent.js";
 import { classifyRequest } from "../classify.js";
 import { ensureWorkspace, pruneWorkspace, pushBranch } from "../git.js";
 import { LIMITS } from "../limits.js";
 import { isAllowedPath } from "../paths.js";
-import { captureAfter } from "../preview.js";
+import { captureAfter, previewDir } from "../preview.js";
 import { parseUndo, type LastVisualOp } from "../simple-edit.js";
-import type { Proof, Run } from "../types.js";
+import type { Playground, Proof, Run } from "../types.js";
 import type { Pilot } from "./access.js";
-import { proofKey } from "./proof.js";
+import { proofKey, readProof } from "./proof.js";
 import { checkRepository } from "./repository.js";
 
 export type PreviewInput = {
   pilot: Pilot; run: Run; text: string; previousSha?: string; guard: () => void;
+  checkpoint: (candidate: Candidate) => void;
 };
 export type Preview = {
   proof: Proof; key: string; sha: string; number: number; url: string; lastOp?: Run["lastVisualOp"];
 };
 
-export async function buildPreview({ pilot, run, text, previousSha, guard }: PreviewInput): Promise<Preview | undefined> {
+export type Candidate = Omit<Preview, "number" | "url">;
+
+/** Both installation and capture run playground code. Pass only the host settings they need. */
+export function capturePrivatePreview(directory: string, playground: Playground, root: string, route: string) {
+  const cwd = relative(realpathSync(root), realpathSync(previewDir(root, playground)));
+  if (isAbsolute(cwd) || cwd === ".." || cwd.startsWith(".." + sep)) throw new Error("Preview outside WhatsApp workspace");
+  const childEnv: NodeJS.ProcessEnv = {};
+  const allowed = new Set(["PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
+    "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "LANG", "LC_ALL", "TZ"]);
+  for (const [key, value] of Object.entries(process.env)) {
+    if (allowed.has(key.toUpperCase())) childEnv[key] = value;
+  }
+  return captureAfter({ runId: directory, playground, workspaceDir: root, route, childEnv });
+}
+
+/** Read-only recovery. A branch without a matching draft requires operator review. */
+export async function publishedPreview(pilot: Pilot, run: Run, candidate: Candidate,
+  github?: Awaited<ReturnType<typeof checkRepository>>): Promise<Preview> {
+  const { owner, repo, defaultBranch } = pilot.playground.github;
+  const client = github ?? await checkRepository(owner, repo, pilot.repoId);
+  const pulls = run.prNumber
+    ? [(await client.pulls.get({ owner, repo, pull_number: run.prNumber })).data]
+    : (await client.pulls.list({
+        owner, repo, state: "open", head: owner + ":" + run.id, base: defaultBranch, per_page: 2,
+      })).data;
+  const pr = pulls[0];
+  if (pulls.length !== 1 || pr.state !== "open" || !pr.draft || !pr.number || !pr.html_url ||
+      (run.prNumber && pr.number !== run.prNumber) || pr.head.ref !== run.id || run.branch !== run.id ||
+      pr.head.sha !== candidate.sha || pr.base.ref !== defaultBranch ||
+      String(pr.head.repo?.id) !== pilot.repoId || String(pr.base.repo?.id) !== pilot.repoId) {
+    throw new Error("Could not verify published draft");
+  }
+  readProof(candidate.key, "desktop");
+  readProof(candidate.key, "mobile");
+  return { ...candidate, number: pr.number, url: pr.html_url };
+}
+
+export async function buildPreview({ pilot, run, text, previousSha, guard, checkpoint }: PreviewInput): Promise<Preview | undefined> {
   const { playground, repoId } = pilot;
   const { owner, repo, defaultBranch } = playground.github;
   if (run.branch !== run.id || !/^minute-[a-f0-9-]{36}$/.test(run.id) || run.branch === defaultBranch ||
@@ -33,7 +73,8 @@ export async function buildPreview({ pilot, run, text, previousSha, guard }: Pre
   async function checkHead() {
     if (!run.prNumber) return;
     const { data } = await github.pulls.get({ owner, repo, pull_number: run.prNumber });
-    if (data.state !== "open" || data.head.ref !== run.branch || data.head.sha !== previousSha ||
+    if (data.state !== "open" || !data.draft || data.number !== run.prNumber || String(data.base.repo?.id) !== repoId ||
+        data.head.ref !== run.branch || data.head.sha !== previousSha ||
         String(data.head.repo?.id) !== repoId || data.base.ref !== defaultBranch) {
       throw new Error("WhatsApp preview head changed");
     }
@@ -71,30 +112,28 @@ export async function buildPreview({ pilot, run, text, previousSha, guard }: Pre
     await git.commit(undo ? "minute: revert previous preview" : "minute: update playground preview");
     const sha = (await git.revparse(["HEAD"])).trim();
     guard();
-    const capture = await captureAfter({ runId: directory, playground, workspaceDir: root, route });
+    const capture = await capturePrivatePreview(directory, playground, root, route);
     if (!capture.path || !capture.phonePath || (await git.revparse(["HEAD"])).trim() !== sha ||
         (await git.diff(["HEAD", "--", ...files])).length) throw new Error("Incomplete preview");
     const key = proofKey(directory);
     guard();
     await checkHead();
     guard();
+    const candidate = {
+      key, sha, lastOp: result.lastOp,
+      proof: { caption: result.summary, route, filesChanged: files },
+    };
+    checkpoint(candidate);
     await pushBranch(root, run.branch);
     guard();
-    let number = run.prNumber;
-    let url = run.prUrl;
-    if (!number) {
-      const { data } = await github.pulls.create({
+    if (!run.prNumber) {
+      await github.pulls.create({
         owner, repo, head: run.branch, base: defaultBranch, draft: true,
         title: "Minute playground change", body: "Visual sign-off applies only to the commit named in a Minute review. Engineering owns the merge.",
       });
-      number = data.number;
-      url = data.html_url;
+      guard();
     }
-    if (!url) throw new Error("Missing preview PR");
-    return {
-      key, sha, number, url, lastOp: result.lastOp,
-      proof: { caption: result.summary, route, filesChanged: files },
-    };
+    return await publishedPreview(pilot, run, candidate, github);
   } finally {
     await pruneWorkspace(directory).catch(() => {});
   }

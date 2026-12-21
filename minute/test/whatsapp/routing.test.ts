@@ -225,6 +225,18 @@ test("a request closed while feedback is in transit does not redirect it to the 
   assert.equal(db.prepare("SELECT 1 FROM jobs WHERE type='iterate'").get(), undefined);
 });
 
+test("an unreadable handoff checkpoint is held without writing to GitHub or preventing revocation", async t => {
+  const { db, deliver, grantId, id } = await approval(t);
+  await deliver(tap("accept", id));
+  db.exec("UPDATE jobs SET payload='{' WHERE type='handoff'");
+  let connects = 0;
+  await handoffOnce(db, pilot, async () => { connects++; throw new Error("unexpected write"); });
+  assert.equal(connects, 0);
+  assert.equal(db.prepare("SELECT handoff FROM wa_approvals").get()?.handoff, "unknown");
+  assert.equal(db.prepare("SELECT status FROM jobs WHERE type='handoff'").get()?.status, "failed");
+  assert.ok(revokeRequester(db, scope, grantId, "admin"));
+});
+
 test("handoff refuses a changed head and never promotes a different commit", async t => {
   const { db, runId, deliver, id, sent, dispatch } = await approval(t);
   const gh = github(runId);

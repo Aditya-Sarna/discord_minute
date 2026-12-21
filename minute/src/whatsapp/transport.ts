@@ -5,6 +5,7 @@ import { queueContent, type Controls } from "./adapter.js";
 import { hasStopReview } from "./consent.js";
 import { day, inWindow, notificationFor, reserveNotice, retryAfter, type Template } from "./delivery.js";
 import { endpointId, unseal } from "./identity.js";
+import { ownedRun } from "./events.js";
 import { claimMessage, recordSendResult, type SendResult } from "./outbox.js";
 import { readProof } from "./proof.js";
 import { actionDigest } from "./routing.js";
@@ -151,21 +152,24 @@ export async function dispatchOne(db: DatabaseSync, pilot: Pilot, graph: Graph) 
     return;
   }
   const template = claim.mode === "template" ? notice : undefined;
+  const { callbackId } = claim;
   function recipient() {
     const access = activeRecipient(db, pilot, grantId);
     const last = access?.requester.lastUserMs;
     if (!access || !last || last > Date.now() || inWindow(last) === Boolean(template)) return;
+    if (runId && !ownedRun(db, access.scope, access.requester, runId)) return;
     const valid = db.prepare(`
       SELECT 1 FROM wa_outbox o LEFT JOIN wa_runs r ON r.run_id = o.run_id AND o.grant_id = r.grant_id
-      WHERE o.id = ? AND o.state IN ('pending','sending')
+      LEFT JOIN runs s ON s.id = r.run_id
+      WHERE o.id = ? AND o.state = 'sending' AND o.callback_id = ? AND o.created_ms > ?
         AND (o.run_id IS NULL OR (r.run_id IS NOT NULL AND
           (o.revision IS NULL OR (r.revision = o.revision AND (r.closed_ms IS NULL OR EXISTS (
             SELECT 1 FROM wa_outcomes f WHERE f.run_id = r.run_id AND f.revision = o.revision
               AND o.effect_key = 'outcome/' || r.repo_id || '/' || r.pr_number || '/' || f.outcome
           ))))))
         AND (o.effect_key NOT GLOB 'proof/*' AND o.effect_key NOT GLOB 'resend/*'
-          OR EXISTS (SELECT 1 FROM runs s WHERE s.id = r.run_id AND s.status = 'proof'))
-    `).get(id);
+          OR s.status = 'proof')
+    `).get(id, callbackId, Date.now() - day);
     if (valid) return { bsuid: access.sender.bsuid, consentMs: access.requester.consentMs };
   }
 
