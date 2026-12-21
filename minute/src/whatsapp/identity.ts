@@ -128,9 +128,20 @@ export function resolveRequester(db: DatabaseSync, scope: Scope, sender: Verifie
   const tag = endpoint && senderTag(endpoint, sender.bsuid, lookupKey);
   if (endpoint !== scope.endpointId || !tag || !Number.isSafeInteger(providerMs) || providerMs > now ||
       providerMs <= now - receiptHorizonMs) return undefined;
+  // consent_ms orders preference messages. Work is valid throughout the current
+  // uninterrupted opt-in, including after a redundant START on this binding.
+  // Fall back to consent_ms for contacts predating the consent history.
   return db.prepare(`
     SELECT g.id AS grantId, b.id AS bindingId, m.id AS memberId, c.id AS contactId,
-      c.consent, c.consent_ms AS consentMs, c.last_user_ms AS lastUserMs
+      c.consent, c.last_user_ms AS lastUserMs,
+      coalesce((
+        SELECT min(opt.effective_ms) FROM wa_consent_events opt
+        WHERE opt.contact_id = c.id AND opt.decision = 'allowed' AND c.consent = 'allowed'
+          AND opt.effective_ms > b.linked_ms AND opt.effective_ms > coalesce((
+            SELECT max(stop.effective_ms) FROM wa_consent_events stop
+            WHERE stop.contact_id = c.id AND stop.decision = 'stopped'
+          ), 0)
+      ), c.consent_ms) AS consentMs
     FROM wa_grants g
     JOIN wa_bindings b ON b.id = g.binding_id
     JOIN wa_members m ON m.id = b.member_id
