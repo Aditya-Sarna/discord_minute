@@ -20,6 +20,20 @@ test("customer window is half-open and rejects future and missing timestamps", (
   assert.equal(inWindow(now - day + 1, now), true);
 });
 
+test("outbox writes nest and roll back atomically without the Node transaction getter", async t => {
+  const { db, runId, grantId } = await setup(t);
+  const legacy = { exec: db.exec.bind(db), prepare: db.prepare.bind(db) } as typeof db;
+  const target = { runId, grantId, effectKey: "text/atomic" };
+  db.exec("BEGIN IMMEDIATE");
+  assert.throws(() => queueContent(legacy, Buffer.alloc(1), target, { text: "private" }));
+  assert.equal(db.prepare("SELECT 1 FROM wa_outbox WHERE effect_key=?").get(target.effectKey), undefined);
+  const id = queueContent(legacy, pilot.keys.encryption, target, { text: "private" });
+  assert.ok(db.prepare("SELECT 1 FROM wa_payloads WHERE outbox_id=?").get(id));
+  db.exec("ROLLBACK");
+  assert.equal(db.prepare("SELECT 1 FROM wa_outbox WHERE id=?").get(id), undefined);
+  assert.equal(db.prepare("SELECT 1 FROM wa_payloads WHERE outbox_id=?").get(id), undefined);
+});
+
 test("explicit throttling honors retry-after, retains the same intent and stops after three attempts", async t => {
   const { db, runId, grantId } = await setup(t);
   const id = queueContent(db, pilot.keys.encryption, { runId, grantId, effectKey: "text/test" }, { text: "hello" });
@@ -65,6 +79,33 @@ test("signed status resolves an ambiguous send once and late events cannot regre
   const row = db.prepare("SELECT state,delivery,wamid,payload_ref FROM wa_outbox WHERE id=?").get(id);
   assert.deepEqual({ ...row }, { state: "accepted", delivery: "read", wamid: "wamid.remote", payload_ref: null });
   assert.equal(db.prepare("SELECT last_user_ms FROM wa_contacts").get()?.last_user_ms, (time + 3) * 1000);
+});
+
+for (const first of ["failed", "read"]) {
+  test(`a quote uses reconciled delivery when ${first} arrives first`, async t => {
+    const { db, deliver, dispatch, makePreview, receipt } = await setup(t);
+    await workOnce(db, pilot, async () => makePreview(1));
+    await dispatch();
+    await receipt(1, first);
+    if (first === "failed") {
+      await deliver(reply("unseen", "darker"));
+      assert.equal(db.prepare("SELECT decision FROM wa_events WHERE wamid='wamid.unseen'").get()?.decision, "unknown_quote");
+    }
+    await receipt(1, first === "failed" ? "read" : "failed");
+    await deliver(reply("seen", "darker"));
+    assert.equal(db.prepare("SELECT decision FROM wa_events WHERE wamid='wamid.seen'").get()?.decision, "queued");
+  });
+}
+
+test("a callback resolving a timeout uses stronger receipts that already arrived", async t => {
+  const { db, runId, grantId, graph, receipt } = await setup(t);
+  const id = queueContent(db, pilot.keys.encryption, { runId, grantId, effectKey: "text/late" }, { text: "hello" });
+  await dispatchOne(db, pilot, { ...graph, send: async () => ({ state: "unknown" }) });
+  const callback = db.prepare("SELECT callback_id FROM wa_outbox WHERE id=?").get(id)?.callback_id;
+  assert.ok(typeof callback === "string");
+  await receipt(1, "read");
+  await receipt(1, "failed", callback);
+  assert.equal(db.prepare("SELECT delivery FROM wa_outbox WHERE id=?").get(id)?.delivery, "read");
 });
 
 test("delivery evidence arriving before HTTP success is reconciled by scoped message ID", async t => {

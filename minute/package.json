@@ -5,6 +5,8 @@
   "description": "Slim handoff between non-tech stakeholders and engineering, in Slack.",
   "type": "module",
   "scripts": {
+    "test:whatsapp": "node test/whatsapp/run.mjs",
+    "pretest": "node test/whatsapp/run.mjs --if-needed",
     "dev": "tsx watch src/index.ts",
     "start": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",

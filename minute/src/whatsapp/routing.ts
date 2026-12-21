@@ -199,8 +199,7 @@ export function routeReply(db: DatabaseSync, input: Reply, now = Date.now()): Re
       SELECT id, run_id, revision, effect_key, mode FROM wa_outbox o
       WHERE endpoint_id = ? AND grant_id = ? AND wamid = ? AND state = 'accepted' AND revision IS NOT NULL
         AND (effect_key GLOB 'proof/*' OR effect_key GLOB 'resend/*' OR effect_key GLOB 'recovery/*')
-        AND NOT EXISTS (SELECT 1 FROM wa_events e WHERE e.endpoint_id = o.endpoint_id
-          AND e.kind = 'status:failed' AND e.wamid = o.wamid)
+        AND o.delivery IS NOT 'failed'
     `).get(scope.endpointId, grantId, input.quoted);
     if (!quoted) return { decision: "unknown_quote" };
     const owner = authorizeRun(db, { ...input, runId: String(quoted.run_id) }, now);

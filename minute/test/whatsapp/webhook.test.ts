@@ -183,6 +183,23 @@ test("link and grant require separate consent, STOP suppresses old and new sends
   assert.equal(db.prepare("SELECT count(*) n FROM wa_consent_events").get()?.n, 4);
 });
 
+test("repeating START keeps the current consent period and STOP wins timestamp ties", async t => {
+  const { db, deliver, enroll } = fixture(t);
+  await enroll();
+  await deliver(message("first", "START", 2), message("again", "OPT IN", 6),
+    message("delayed", "NEW blue header", 4));
+  assert.equal(db.prepare("SELECT count(*) n FROM jobs").get()?.n, 1);
+  assert.equal(db.prepare("SELECT consent_ms FROM wa_contacts").get()?.consent_ms, (time + 6) * 1000);
+  await deliver(message("old-stop", "STOP", 1));
+  assert.equal(db.prepare("SELECT consent FROM wa_contacts").get()?.consent, "allowed");
+  await deliver(message("tie-stop", "STOP", 6), message("tie-start", "START", 6));
+  assert.equal(db.prepare("SELECT consent FROM wa_contacts").get()?.consent, "stopped");
+  await deliver(message("resume", "START", 9), message("repeat", "START", 12),
+    message("pre-stop", "NEW green header", 5), message("post-stop", "NEW dark header", 10));
+  assert.equal(db.prepare("SELECT decision FROM wa_events WHERE wamid='wamid.pre-stop'").get()?.decision, "denied");
+  assert.equal(db.prepare("SELECT decision FROM wa_events WHERE wamid='wamid.post-stop'").get()?.decision, "queued");
+});
+
 test("unresolved opt-out holds dispatch, and a revoked sender can still opt out", async t => {
   const { db, deliver, enroll } = fixture(t);
   const { grantId } = await enroll();

@@ -8,7 +8,7 @@ import { loadConfig } from "../../src/config.js";
 import { identityKeys } from "../../src/whatsapp/identity.js";
 import { proofKey } from "../../src/whatsapp/proof.js";
 import { cloudApi, dispatchOne } from "../../src/whatsapp/transport.js";
-import { config, fixture, message } from "./fixture.js";
+import { change, config, fixture, message, time } from "./fixture.js";
 
 export const pilot = {
   destination: { appId: "1", wabaId: "2", phoneNumberId: "3" },
@@ -67,5 +67,14 @@ export async function setup(t: TestContext, options: NodeJS.ProcessEnv = {}) {
     return Response.json({ messages: [{ id: "wamid.out" + sent.length }] });
   });
   const dispatch = () => dispatchOne(db, pilot, graph);
-  return { app, db, deliver, grantId, runId, makePreview, sent, uploads, graph, dispatch, root, post };
+  async function receipt(n: number, status: string, callback?: string) {
+    const statuses = [{
+      id: "wamid.out" + n, status, timestamp: String(time + 25), biz_opaque_callback_data: callback,
+    }];
+    const result = await post(JSON.stringify({
+      object: "whatsapp_business_account", entry: [{ id: "2", changes: [change([], { statuses })] }],
+    }));
+    assert.equal(result.statusCode, 200, result.body);
+  }
+  return { app, db, deliver, grantId, runId, makePreview, sent, uploads, graph, dispatch, root, post, receipt };
 }
