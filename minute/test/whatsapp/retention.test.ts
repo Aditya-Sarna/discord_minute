@@ -7,11 +7,28 @@ import { test } from "node:test";
 import { day } from "../../src/whatsapp/delivery.js";
 import { queueContent } from "../../src/whatsapp/adapter.js";
 import { pruneFiles, pruneRecords } from "../../src/whatsapp/retention.js";
+import { usesPilotDatabase } from "../../src/whatsapp/runtime.js";
 import { pilotStatus } from "../../src/whatsapp/status.js";
 import { workOnce } from "../../src/whatsapp/worker.js";
 import { migrateWhatsApp } from "../../src/whatsapp/schema.js";
 import { message, sender } from "./fixture.js";
 import { pilot, reply, setup } from "./preview-fixture.js";
+
+test("retention only runs against the pilot's main database file", async t => {
+  const { db, root } = await setup(t);
+  assert.equal(usesPilotDatabase(db, root), false);
+  const file = join(root, "minute.sqlite");
+  const disk = new DatabaseSync(file);
+  try {
+    assert.equal(usesPilotDatabase(disk, root), true);
+    assert.equal(usesPilotDatabase(disk, join(root, "other")), false);
+    db.prepare("ATTACH DATABASE ? AS other").run(file);
+    assert.equal(usesPilotDatabase(db, root), false);
+    db.exec("DETACH DATABASE other");
+  } finally {
+    disk.close();
+  }
+});
 
 test("idle drafts expire locally, then private content, proofs and settled rows are removed in order", async t => {
   const { db, root, runId, makePreview, dispatch, deliver, sent } = await setup(t);

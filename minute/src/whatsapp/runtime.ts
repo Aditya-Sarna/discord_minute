@@ -13,6 +13,12 @@ import { pruneFiles, pruneRecords } from "./retention.js";
 import { cloudApi, dispatchOne } from "./transport.js";
 import { recoverPreviewJobs, workOnce } from "./worker.js";
 
+/** SQLite exposes the main file even on Node releases without DatabaseSync.location(). */
+export function usesPilotDatabase(db: DatabaseSync, root: string) {
+  const main = db.prepare("SELECT file FROM pragma_database_list WHERE name = 'main'").get();
+  return typeof main?.file === "string" && main.file !== "" && resolve(main.file) === resolve(root, "minute.sqlite");
+}
+
 // A handoff or send for one run need not wait for another run's screenshot.
 export function registerPilot(app: FastifyInstance, db: DatabaseSync, pilot: Pilot, env: NodeJS.ProcessEnv) {
   const token = env.WHATSAPP_ACCESS_TOKEN?.trim();
@@ -43,7 +49,7 @@ export function registerPilot(app: FastifyInstance, db: DatabaseSync, pilot: Pil
     poll("expiry", async () => { expire.run(Date.now()); expireMedia(db); }, 60_000);
     // Ingress-only deployments also expire private data. Never sweep a different DB's files.
     const root = dataDir();
-    if (db.location() === resolve(root, "minute.sqlite")) {
+    if (usesPilotDatabase(db, root)) {
       const maintain = async () => {
         pruneRecords(db);
         const counts = await pruneFiles(db, root);
