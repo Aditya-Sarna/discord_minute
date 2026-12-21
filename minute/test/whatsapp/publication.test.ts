@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { recoverPreviewJobs, recheckPublication, workOnce } from "../../src/whatsapp/worker.js";
 import { pilot, reply, setup } from "./preview-fixture.js";
-import { scope } from "./fixture.js";
+import { message, scope } from "./fixture.js";
 
 async function interrupted(t: TestContext) {
   const ctx = await setup(t);
@@ -97,6 +97,33 @@ test("a changed remote head stays on hold until a scoped read-only recheck succe
   assert.equal(db.prepare("SELECT count(*) n FROM wa_publications WHERE state='unknown'").get()?.n, 0);
   await dispatch();
   assert.equal(sent.length, 1);
+});
+
+test("operator read-back after STOP and START releases a verified draft without reviving delivery", async t => {
+  const { db, runId, deliver, verify, reads, dispatch, sent, draft, preview } = await interrupted(t);
+  await deliver(message("off", "STOP", 5));
+  await verify();
+  assert.equal(reads.length, 0);
+  assert.equal(db.prepare("SELECT state FROM wa_publications").get()?.state, "unknown");
+  await deliver(message("back", "START", 6));
+  draft.head.sha = "9".repeat(40);
+  recheckPublication(db, scope, runId, "admin");
+  await verify();
+  assert.equal(db.prepare("SELECT state FROM wa_publications").get()?.state, "unknown");
+  draft.head.sha = preview.sha;
+  recheckPublication(db, scope, runId, "admin");
+  db.exec("UPDATE jobs SET status='running' WHERE status='queued'");
+  recoverPreviewJobs(db);
+  await verify();
+  await verify();
+  assert.equal(reads.length, 4);
+  assert.equal(db.prepare("SELECT 1 FROM wa_publications").get(), undefined);
+  assert.equal(db.prepare("SELECT active_job_id FROM wa_runs").get()?.active_job_id, null);
+  assert.equal(db.prepare("SELECT status FROM runs").get()?.status, "exited");
+  assert.equal(db.prepare("SELECT commit_sha FROM wa_revisions").get()?.commit_sha, preview.sha);
+  assert.equal(db.prepare("SELECT 1 FROM wa_outbox WHERE state='pending'").get(), undefined);
+  await dispatch();
+  assert.equal(sent.length, 0);
 });
 
 test("recovery rejects changed proof bytes and does not publish an image", async t => {
