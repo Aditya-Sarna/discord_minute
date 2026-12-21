@@ -181,6 +181,33 @@ test("wrong sender, forged, expired, forwarded, mismatched and textual confirmat
   assert.equal(db.prepare("SELECT count(*) n FROM jobs").get()?.n, 1);
 });
 
+test("a failed prompt cannot approve until stronger delivery evidence arrives for the same message", async t => {
+  const { db, deliver, dispatch, sent, receipt, runId } = await first(t);
+  await deliver(reply("ask", "APPROVE"));
+  await receipt(1, "failed");
+  await receipt(1, "read");
+  await dispatch();
+  const id = sent[1].interactive!.action.buttons[0].reply.id;
+  await receipt(2, "failed");
+  await deliver(tap("too-early", id));
+  assert.equal(db.prepare("SELECT 1 FROM wa_approvals").get(), undefined);
+  await receipt(2, "delivered");
+  await deliver(tap("ok", id));
+  const gh = github(runId);
+  await handoffOnce(db, pilot, gh.connect);
+  assert.equal(gh.comments.length, 1);
+  assert.equal(db.prepare("SELECT handoff FROM wa_approvals").get()?.handoff, "done");
+});
+
+test("a second START after confirmation preserves sign-off for the same version", async t => {
+  const { db, runId, id, deliver } = await approval(t);
+  await deliver(tap("ok", id), message("again", "START", 9));
+  const gh = github(runId);
+  await handoffOnce(db, pilot, gh.connect);
+  assert.equal(gh.comments.length, 1);
+  assert.equal(db.prepare("SELECT handoff FROM wa_approvals").get()?.handoff, "done");
+});
+
 test("an intervening edit permanently invalidates approval even if the edit fails", async t => {
   const { db, deliver, id } = await approval(t);
   await deliver(reply("edit", "darker"), tap("lost-race", id));

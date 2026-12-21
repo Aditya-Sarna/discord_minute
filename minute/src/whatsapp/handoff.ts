@@ -73,8 +73,7 @@ function authorized(db: DatabaseSync, pilot: Pilot, work: Work, intent: Intent) 
       AND c.action = 'approve' AND c.run_version = ? AND v.commit_sha = ? AND v.proof_key = ?
       AND o.grant_id = ? AND p.grant_id = o.grant_id AND o.endpoint_id = e.endpoint_id AND p.endpoint_id = e.endpoint_id
       AND o.state = 'accepted' AND p.state = 'accepted' AND p.mode = 'session'
-      AND NOT EXISTS (SELECT 1 FROM wa_events f WHERE f.endpoint_id = e.endpoint_id
-        AND f.kind = 'status:failed' AND f.wamid IN (p.wamid, o.wamid))
+      AND p.delivery IS NOT 'failed' AND o.delivery IS NOT 'failed'
   `).get(work.eventId, work.runId, intent.revision, work.id, work.attempts + 1, intent.version - 1,
     intent.sha, work.proofKey, work.grantId);
   if (valid) return owner.run;

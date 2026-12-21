@@ -137,8 +137,7 @@ function applyControl(db: DatabaseSync, input: Reply, grantId: string, now: numb
       AND o.endpoint_id = ? AND o.grant_id = ? AND o.wamid = ? AND o.state = 'accepted'
       AND p.grant_id = o.grant_id AND p.endpoint_id = o.endpoint_id AND p.state = 'accepted'
       AND (p.effect_key GLOB 'proof/*' OR p.effect_key GLOB 'resend/*')
-      AND NOT EXISTS (SELECT 1 FROM wa_events e WHERE e.kind = 'status:failed'
-        AND e.endpoint_id = o.endpoint_id AND e.wamid IN (o.wamid, p.wamid))
+      AND o.delivery IS NOT 'failed' AND p.delivery IS NOT 'failed'
       AND ((a.action = 'select' AND o.run_id IS NULL AND o.effect_key GLOB 'select/*' AND s.expires_ms > ?)
         OR (a.action IN ('approve','close') AND p.mode = 'session' AND o.run_id = a.run_id AND o.revision = a.revision
           AND o.effect_key GLOB 'confirm/*'))
@@ -234,8 +233,7 @@ export function routeReply(db: DatabaseSync, input: Reply, now = Date.now()): Re
         AND o.grant_id = r.grant_id AND o.endpoint_id = ? AND o.state = 'accepted'
         AND (o.mode = 'session' OR ? = 1)
         AND (o.effect_key GLOB 'proof/*' OR o.effect_key GLOB 'resend/*')
-        AND NOT EXISTS (SELECT 1 FROM wa_events e WHERE e.kind = 'status:failed'
-          AND e.endpoint_id = o.endpoint_id AND e.wamid = o.wamid)
+        AND o.delivery IS NOT 'failed'
       ORDER BY o.updated_ms DESC, o.rowid DESC LIMIT 1
     )
     WHERE r.grant_id = ? AND r.repo_id = ? AND r.active_job_id IS NULL AND r.closed_ms IS NULL
