@@ -1,4 +1,4 @@
-export type Surface = "slack" | "discord";
+export type Surface = "slack" | "discord" | "whatsapp";
 
 export type RunStatus =
   | "classifying"
@@ -64,6 +64,7 @@ export type Run = {
 
 export type Playground = {
   id: string;
+  slackChannelIds?: string[];
   discordChannelIds: string[];
   github: {
     owner: string;
@@ -90,7 +91,6 @@ export type Playground = {
 export type MinuteConfig = {
   name: string;
   admins: {
-    discordUserIds: string[];
     slackUserIds?: string[];
     discordUserIds: string[];
     githubLogins: string[];
@@ -101,6 +101,7 @@ export type MinuteConfig = {
   };
   tech: {
     slackUserIds?: string[];
+    discordUserIds: string[];
   };
   playgrounds: Playground[];
 };

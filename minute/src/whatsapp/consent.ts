@@ -1,0 +1,116 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { audit } from "./identity.js";
+import { immediate } from "./schema.js";
+
+type Preference = "allowed" | "stopped";
+
+export function preferenceFor(text: string): Preference | undefined {
+  const command = text.normalize("NFKC").trim().replace(/\s+/g, " ").replace(/[.!?,]+$/, "").trim().toLowerCase();
+  if (/^(?:please )?(?:stop|stop ?all|unsubscribe|opt[ _-]?out|quit|end|cancel|remove me|stop (?:sending )?(?:messages|notifications|updates)|stop messaging me|(?:do not|don['’]t) (?:message|contact) me)(?: please)?$/.test(command)) {
+    return "stopped";
+  }
+  if (/^(start|opt[ -]?in|subscribe)$/.test(command)) return "allowed";
+  return undefined;
+}
+
+export function hasStopReview(db: DatabaseSync, endpoint: string): boolean {
+  return Boolean(db.prepare("SELECT 1 FROM wa_events WHERE endpoint_id = ? AND decision = 'stop_review' LIMIT 1").get(endpoint));
+}
+
+type Change = {
+  contactId: string;
+  decision: Preference;
+  eventId: string | null;
+  actor: string | null;
+  effectiveMs: number;
+  now: number;
+};
+
+function changeConsent(db: DatabaseSync, change: Change): string {
+  const { contactId, decision, eventId, actor, effectiveMs, now } = change;
+  // Meta timestamps have second precision. STOP wins if both decisions share a timestamp.
+  const updated = db.prepare(`
+    UPDATE wa_contacts SET consent = ?, consent_ms = ?
+    WHERE id = ? AND (consent_ms IS NULL OR consent_ms < ?
+      OR (consent_ms = ? AND ? = 'stopped' AND consent <> 'stopped'))
+  `).run(decision, effectiveMs, contactId, effectiveMs, effectiveMs, decision);
+  if (!updated.changes) return "stale_consent";
+
+  if (decision === "stopped") {
+    db.prepare(`
+      UPDATE wa_actions SET expires_ms = 0 WHERE used_event_id IS NULL AND outbox_id IN (
+        SELECT o.id FROM wa_outbox o JOIN wa_grants g ON g.id = o.grant_id
+        JOIN wa_bindings b ON b.id = g.binding_id WHERE b.contact_id = ?
+      )
+    `).run(contactId);
+    db.prepare(`
+      DELETE FROM wa_selections WHERE outbox_id IN (
+        SELECT o.id FROM wa_outbox o JOIN wa_grants g ON g.id = o.grant_id
+        JOIN wa_bindings b ON b.id = g.binding_id WHERE b.contact_id = ?
+      )
+    `).run(contactId);
+    db.prepare(`
+      UPDATE wa_outbox SET state = 'suppressed', updated_ms = ?, payload_ref = NULL
+      WHERE state = 'pending' AND grant_id IN (
+        SELECT g.id FROM wa_grants g JOIN wa_bindings b ON b.id = g.binding_id WHERE b.contact_id = ?
+      )
+    `).run(now, contactId);
+  }
+  const source = eventId === null ? "operator" : "whatsapp";
+  db.prepare(`
+    INSERT INTO wa_consent_events(id, contact_id, event_id, actor_id, source, policy, decision, effective_ms, recorded_ms)
+    VALUES (?, ?, ?, ?, ?, 'minute-updates-v1', ?, ?, ?)
+  `).run(randomUUID(), contactId, eventId, actor, source, decision, effectiveMs, now);
+  audit(db, now, actor, "consent", contactId, decision, source);
+  return decision;
+}
+
+/** Runs inside the receipt transaction, before project authorization. */
+export function inboundConsent(db: DatabaseSync, input: {
+  endpoint: string; tag: Buffer; eventId: string; decision: Preference; providerMs: number; now: number;
+}): string {
+  const { endpoint, tag, eventId, decision, providerMs, now } = input;
+  if (decision === "stopped") {
+    // Retain only a keyed suppression tag for a previously unknown sender.
+    db.prepare(`
+      INSERT INTO wa_contacts(id, endpoint_id, sender_tag) VALUES (?, ?, ?)
+      ON CONFLICT(endpoint_id, sender_tag) DO NOTHING
+    `).run(randomUUID(), endpoint, tag);
+  }
+  const contact = db.prepare(`
+    SELECT c.id, b.linked_ms, m.id AS member_id FROM wa_contacts c
+    LEFT JOIN wa_bindings b ON b.contact_id = c.id AND b.revoked_ms IS NULL
+    LEFT JOIN wa_members m ON m.id = b.member_id AND m.disabled_ms IS NULL
+    WHERE c.endpoint_id = ? AND c.sender_tag = ?
+  `).get(endpoint, tag);
+  if (!contact) return "unlinked";
+  if (decision === "allowed" && (!contact.member_id || providerMs <= Number(contact.linked_ms) ||
+      providerMs > now || providerMs < now - 24 * 60 * 60_000)) return "invalid_opt_in";
+  const effectiveMs = providerMs > now || providerMs <= 0 ? now : providerMs;
+  return changeConsent(db, {
+    contactId: String(contact.id), actor: contact.member_id ? String(contact.member_id) : null,
+    eventId, decision, effectiveMs, now,
+  });
+}
+
+export function operatorStop(db: DatabaseSync, endpoint: string, binding: string, operator: string, now = Date.now()) {
+  return immediate(db, () => {
+    const row = db.prepare("SELECT contact_id FROM wa_bindings WHERE id = ? AND endpoint_id = ?").get(binding, endpoint);
+    if (!row) throw new Error("Unknown binding for this endpoint");
+    return changeConsent(db, {
+      contactId: String(row.contact_id), actor: operator, eventId: null, decision: "stopped", effectiveMs: now, now,
+    });
+  });
+}
+
+export function finishStopReview(db: DatabaseSync, endpoint: string, eventId: string, operator: string, now = Date.now()) {
+  return immediate(db, () => {
+    const updated = db.prepare(`
+      UPDATE wa_events SET decision = 'stop_reviewed'
+      WHERE id = ? AND endpoint_id = ? AND decision = 'stop_review'
+    `).run(eventId, endpoint);
+    if (!updated.changes) throw new Error("No pending stop review for this endpoint");
+    audit(db, now, operator, "review", eventId, "resolved", "stop_reviewed");
+  });
+}

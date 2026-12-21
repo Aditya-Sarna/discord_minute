@@ -74,8 +74,16 @@ export function previewDir(workspaceDir: string, playground: Playground): string
   return workspaceDir;
 }
 
-function previewStartEnv(port: string): NodeJS.ProcessEnv {
+function previewProcessEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
+  for (const name of Object.keys(env)) {
+    if (name.toUpperCase().startsWith("WHATSAPP_")) delete env[name];
+  }
+  return env;
+}
+
+function previewStartEnv(port: string): NodeJS.ProcessEnv {
+  const env = previewProcessEnv();
   delete env.CI;
   if (env.PLAYWRIGHT_BROWSERS_PATH?.includes("cursor-sandbox-cache")) {
     delete env.PLAYWRIGHT_BROWSERS_PATH;
@@ -208,7 +216,7 @@ function lockfileHash(dir: string): string | undefined {
 
 async function runNpmInstall(cwd: string, timeoutMs: number): Promise<void> {
   await new Promise<void>((resolve, reject) => {
-    const env: NodeJS.ProcessEnv = { ...process.env, NODE_ENV: "development", npm_config_legacy_peer_deps: "true" };
+    const env: NodeJS.ProcessEnv = { ...previewProcessEnv(), NODE_ENV: "development", npm_config_legacy_peer_deps: "true" };
     delete env.CI;
     const child = spawn("npm", ["install", "--no-audit", "--no-fund", "--legacy-peer-deps"], {
       cwd,
