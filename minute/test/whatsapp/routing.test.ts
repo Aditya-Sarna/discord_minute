@@ -129,14 +129,19 @@ test("only a signed, matching GitHub callback wakes a check, then one verified o
     if (old === undefined) delete process.env.GITHUB_TOKEN;
     else process.env.GITHUB_TOKEN = old;
   });
+  let merged: boolean | undefined;
   t.mock.method(globalThis, "fetch", async (url: string) => {
     if (!url.endsWith("/pulls/10")) return Response.json({ id: 4 });
     return Response.json({
-      number: 10, state: "closed", merged: true,
+      number: 10, state: "closed", merged,
       head: { ref: runId, repo: { id: 4 }, sha: "1".repeat(40) },
       base: { ref: pilot.playground.github.defaultBranch, repo: { id: 4 } },
     });
   });
+  await checkOutcome(db, pilot);
+  assert.equal(db.prepare("SELECT 1 FROM wa_outcomes").get(), undefined);
+  merged = true;
+  await callback("confirmed");
   await checkOutcome(db, pilot);
   await callback("late");
   await checkOutcome(db, pilot, async () => "closed");
@@ -351,6 +356,62 @@ test("recovery after lost GitHub responses reconciles without repeating either r
   assert.equal(gh.ready.length, 1);
   assert.equal(db.prepare("SELECT handoff FROM wa_approvals").get()?.handoff, "done");
 });
+
+for (const lost of [false, true]) {
+  test(`a PR closed immediately after ready reaches the outcome poll with ${lost ? "a lost" : "a successful"} response`, async t => {
+    const { db, deliver, runId, id, sent, dispatch } = await approval(t);
+    const gh = github(runId);
+    const { markReady } = gh.api;
+    gh.api.markReady = async node => {
+      await markReady(node);
+      gh.head.open = false;
+      if (lost) throw new Error("lost response");
+    };
+    await deliver(tap("ok", id));
+    await handoffOnce(db, pilot, gh.connect);
+    db.exec("UPDATE jobs SET available_at=0 WHERE type='handoff'");
+    await handoffOnce(db, pilot, gh.connect);
+    assert.equal(gh.comments.length, 1);
+    assert.deepEqual(gh.ready, ["pr-node"]);
+    assert.equal(db.prepare("SELECT handoff FROM wa_approvals").get()?.handoff, "done");
+    await dispatch();
+    assert.equal(sent.length, 2);
+    let polls = 0;
+    const outcome = lost ? "closed" : "merged";
+    await checkOutcome(db, pilot, async () => { polls++; return outcome; });
+    await checkOutcome(db, pilot, async () => { polls++; return outcome; });
+    await dispatch();
+    assert.equal(polls, 1);
+    assert.equal(sent.length, 3);
+    assert.match(sent[2].text!.body, lost ? /without merging/ : /Engineering merged/);
+  });
+}
+
+for (const reason of ["changed SHA", "missing review", "closed before sign-off"]) {
+  test(`a closed PR with ${reason} cannot report a successful handoff`, async t => {
+    const { db, deliver, runId, id } = await approval(t);
+    const gh = github(runId);
+    const { markReady } = gh.api;
+    if (reason === "closed before sign-off") gh.head.open = false;
+    gh.api.markReady = async node => {
+      await markReady(node);
+      gh.head.open = false;
+      if (reason === "changed SHA") gh.head.sha = "9".repeat(40);
+      else gh.api.hasReview = async () => false;
+      throw new Error("lost response");
+    };
+    await deliver(tap("ok", id));
+    for (let i = 0; i < 3; i++) {
+      db.exec("UPDATE jobs SET available_at=0 WHERE type='handoff'");
+      await handoffOnce(db, pilot, gh.connect);
+    }
+    const before = reason === "closed before sign-off";
+    assert.equal(gh.comments.length, before ? 0 : 1);
+    assert.equal(gh.ready.length, before ? 0 : 1);
+    assert.equal(db.prepare("SELECT handoff FROM wa_approvals").get()?.handoff, before ? "blocked" : "unknown");
+    await checkOutcome(db, pilot, async () => assert.fail("unverified closure"));
+  });
+}
 
 test("lost sign-off without a matching GitHub review becomes unknown and never repeats", async t => {
   const { db, deliver, runId, id } = await approval(t);
