@@ -88,11 +88,24 @@ export function recordSendResult(db: DatabaseSync, id: string, attempt: number, 
     }
     result = { state: "failed" };
   }
-  return Boolean(db.prepare(`
+  const updated = db.prepare(`
     UPDATE wa_outbox SET state = ?, wamid = ?, updated_ms = ?,
       payload_ref = CASE WHEN ? = 'unknown' THEN payload_ref ELSE NULL END
     WHERE id = ? AND attempts = ? AND state = 'sending'
-  `).run(result.state, result.state === "accepted" ? result.wamid : null, now, result.state, id, attempt).changes);
+    RETURNING endpoint_id
+  `).get(result.state, result.state === "accepted" ? result.wamid : null, now, result.state, id, attempt);
+  if (updated && result.state === "accepted") {
+    // A status without callback data can precede the HTTP response that supplies the wamid.
+    const endpoint = String(updated.endpoint_id);
+    for (const status of ["read", "delivered", "failed", "sent"] as const) {
+      if (db.prepare("SELECT 1 FROM wa_events WHERE endpoint_id = ? AND wamid = ? AND kind = ?")
+        .get(endpoint, result.wamid, "status:" + status)) {
+        deliveryStatus(db, endpoint, result.wamid, status, undefined, now);
+        break;
+      }
+    }
+  }
+  return Boolean(updated);
 }
 
 export function recoverInterruptedSends(db: DatabaseSync, now = Date.now()): void {

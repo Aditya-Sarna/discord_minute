@@ -47,12 +47,19 @@ export type RequesterInput = { scope: Scope; sender: VerifiedSender; lookupKey: 
 export function authorizeRun(db: DatabaseSync, input: RequesterInput & { runId: string }, now = Date.now()) {
   const requester = resolveRequester(db, input.scope, input.sender, input.lookupKey, input.providerMs, now);
   if (!requester || requester.consent === "stopped" || hasStopReview(db, input.scope.endpointId)) return undefined;
+  const owner = ownedRun(db, input.scope, requester, input.runId);
+  return owner?.closedMs === null ? owner : undefined;
+}
+
+/** Terminal notifications also need ownership checks after a request has closed. */
+export function ownedRun(db: DatabaseSync, scope: Scope, requester: NonNullable<ReturnType<typeof resolveRequester>>,
+  runId: string) {
   const row = db.prepare(`
-    SELECT r.version, r.revision, r.active_job_id, r.pr_number, s.data, s.status
+    SELECT r.version, r.revision, r.active_job_id, r.pr_number, r.closed_ms, s.data, s.status
     FROM wa_runs r JOIN runs s ON s.id = r.run_id
-    WHERE r.run_id = ? AND r.grant_id = ? AND r.repo_id = ? AND r.closed_ms IS NULL
+    WHERE r.run_id = ? AND r.grant_id = ? AND r.repo_id = ?
       AND s.surface = 'whatsapp' AND s.thread_id = r.run_id AND s.playground_id = ? AND s.pr_number IS r.pr_number
-  `).get(input.runId, requester.grantId, input.scope.repoId, input.scope.playgroundId);
+  `).get(runId, requester.grantId, scope.repoId, scope.playgroundId);
   if (!row) return undefined;
   let run: Run | null;
   try {
@@ -60,15 +67,15 @@ export function authorizeRun(db: DatabaseSync, input: RequesterInput & { runId: 
   } catch {
     return undefined;
   }
-  if (!run || run.surface !== "whatsapp" || run.id !== input.runId || run.threadId !== run.id ||
+  if (!run || run.surface !== "whatsapp" || run.id !== runId || run.threadId !== run.id ||
       run.channelId !== requester.contactId || run.requesterId !== requester.memberId ||
-      run.playgroundId !== input.scope.playgroundId || run.status !== row.status || run.kind !== "tweak" ||
+      run.playgroundId !== scope.playgroundId || run.status !== row.status || run.kind !== "tweak" ||
       (run.prNumber ?? null) !== row.pr_number || (row.pr_number !== null && run.branch !== run.id)) {
     return undefined;
   }
   return {
     run, requester, version: Number(row.version), revision: Number(row.revision),
-    activeJobId: row.active_job_id as string | null,
+    activeJobId: row.active_job_id as string | null, closedMs: row.closed_ms as number | null,
   };
 }
 

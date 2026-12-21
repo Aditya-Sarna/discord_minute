@@ -6,6 +6,7 @@ export type Destination = { appId: string; wabaId: string; phoneNumberId: string
 export type Scope = { endpointId: string; playgroundId: string; repoId: string };
 export type VerifiedSender = Destination & { bsuid: string };
 export type IdentityKeys = { lookup: Buffer; encryption: Buffer };
+export const receiptHorizonMs = 30 * 86_400_000;
 
 export function identityKeys(env: NodeJS.ProcessEnv): IdentityKeys {
   const lookup = env.WHATSAPP_LOOKUP_KEY ?? "";
@@ -126,7 +127,7 @@ export function resolveRequester(db: DatabaseSync, scope: Scope, sender: Verifie
   const endpoint = endpointId(db, sender);
   const tag = endpoint && senderTag(endpoint, sender.bsuid, lookupKey);
   if (endpoint !== scope.endpointId || !tag || !Number.isSafeInteger(providerMs) || providerMs > now ||
-      providerMs < now - 30 * 24 * 60 * 60_000) return undefined;
+      providerMs <= now - receiptHorizonMs) return undefined;
   return db.prepare(`
     SELECT g.id AS grantId, b.id AS bindingId, m.id AS memberId, c.id AS contactId,
       c.consent, c.consent_ms AS consentMs, c.last_user_ms AS lastUserMs
@@ -173,7 +174,8 @@ function invalidateGrant(db: DatabaseSync, grant: string, now: number): void {
   db.prepare(`
     UPDATE wa_approvals SET handoff = CASE WHEN EXISTS (
       SELECT 1 FROM wa_events e JOIN jobs j ON j.id = e.job_id WHERE e.id = wa_approvals.event_id
-        AND json_extract(j.payload, '$.phase') IN ('review','ready')
+        AND CASE WHEN json_valid(j.payload) THEN coalesce(json_extract(j.payload, '$.phase'), '') <> 'verify'
+          ELSE 1 END
     ) THEN 'unknown' ELSE 'blocked' END
     WHERE handoff = 'pending' AND run_id IN (SELECT run_id FROM wa_runs WHERE grant_id = ?)
   `)
@@ -186,8 +188,8 @@ export function revokeRequester(db: DatabaseSync, scope: Scope, grant: string, o
   return immediate(db, () => {
     const allowed = db.prepare(`
       SELECT 1 FROM wa_grants g JOIN wa_bindings b ON b.id = g.binding_id
-      WHERE g.id = ? AND b.endpoint_id = ? AND g.playground_id = ? AND g.revoked_ms IS NULL
-    `).get(grant, scope.endpointId, scope.playgroundId);
+      WHERE g.id = ? AND b.endpoint_id = ? AND g.playground_id = ? AND g.repo_id = ? AND g.revoked_ms IS NULL
+    `).get(grant, scope.endpointId, scope.playgroundId, scope.repoId);
     if (!allowed) return false;
     invalidateGrant(db, grant, now);
     audit(db, now, operator, "revoke", grant, "allowed", "grant_revoked");
