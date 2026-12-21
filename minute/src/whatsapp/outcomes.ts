@@ -75,7 +75,7 @@ async function githubOutcome(pilot: Pilot, item: Target): Promise<Outcome | unde
   const { data: pr } = await github.pulls.get(params);
   if (pr.number !== item.number || String(pr.base.repo.id) !== pilot.repoId || pr.base.ref !== defaultBranch ||
       String(pr.head.repo?.id) !== pilot.repoId || pr.head.ref !== item.runId || pr.head.sha !== item.sha) return;
-  if (pr.state === "closed") return pr.merged ? "merged" : "closed";
+  if (pr.state === "closed" && typeof pr.merged === "boolean") return pr.merged ? "merged" : "closed";
   if (pr.state !== "open" || pr.draft) return;
   const changes = new Set<number>();
   for await (const page of github.paginate.iterator(github.pulls.listReviews, { ...params, per_page: 100 })) {

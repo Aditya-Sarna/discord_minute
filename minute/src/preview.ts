@@ -299,8 +299,7 @@ function photoSkipReason(message: string): string {
 
 function killTree(child: ChildProcess) {
   const tracked = livePreviews.delete(child);
-  if (!child.pid) return;
-  if (process.platform === "win32") {
+  if (child.pid && process.platform === "win32") {
     // Windows shells spawn a separate server. Stop both before releasing the workspace.
     if (!tracked || child.exitCode !== null || child.signalCode !== null) return;
     const taskkill = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
@@ -308,8 +307,12 @@ function killTree(child: ChildProcess) {
       windowsHide: true, stdio: "ignore", timeout: 5_000,
     });
     if (result.status !== 0) child.kill();
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+    child.unref();
     return;
   }
+  if (!child.pid) return;
   try {
     process.kill(-child.pid, "SIGTERM");
   } catch {

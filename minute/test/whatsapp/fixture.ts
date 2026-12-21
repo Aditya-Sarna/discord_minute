@@ -50,8 +50,8 @@ export function fixture(t: TestContext, options: NodeJS.ProcessEnv = {}) {
   const db = openDb(":memory:");
   db.exec("INSERT INTO wa_endpoints VALUES ('ep', '1', '2', '3', NULL)");
   const app = Fastify();
-  registerGithubWebhook(app);
   registerWhatsAppWebhook(app, db, { ...config, ...options });
+  registerGithubWebhook(app);
   t.after(async () => {
     await app.close();
     closeDb();

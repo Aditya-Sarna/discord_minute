@@ -17,7 +17,8 @@ type Reply = RequesterInput & {
 type Owner = NonNullable<ReturnType<typeof authorizeRun>>;
 type Result = { decision: string; jobId?: string };
 type Action = "select" | "approve" | "close";
-type Binding = { runId: string; revision: number; version: number; source: string };
+// A stored revision without an accepted image can only be selected for a resend.
+type Binding = { runId: string; revision: number; version: number; source: string | null };
 type Candidate = Binding & { number: number; summary: string };
 const lifetime = 15 * 60_000;
 const token = () => randomBytes(24).toString("base64url");
@@ -108,10 +109,17 @@ function claim(db: DatabaseSync, owner: Owner, type: "iterate" | "handoff", payl
   return { decision: "queued", jobId };
 }
 
+// Recheck this when a list is consumed. Another send may have started in the meantime.
+const unsettledPreview = `SELECT 1 FROM wa_outbox
+  WHERE (effect_key GLOB 'proof/*' OR effect_key GLOB 'resend/*') AND state IN ('pending','sending','unknown')`;
+
 function feedback(db: DatabaseSync, input: Reply, owner: Owner, text: string): Result {
   const { run, revision, requester } = owner;
   const kind = feedbackKind(text);
   if (kind !== "edit" && kind !== "desktop" && kind !== "mobile") return { decision: "unsupported" };
+  if (kind !== "edit" && db.prepare(`${unsettledPreview} AND run_id = ? AND revision = ?`).get(run.id, revision)) {
+    return { decision: "busy" };
+  }
   if (kind === "edit" && (run.iterationCount ?? 0) >= LIMITS.iterations) return { decision: "iteration_limit" };
   if (!takeToken(`iterate:whatsapp:${requester.memberId}`, LIMITS.iteratesPerUserHour, db)) {
     return { decision: "rate_limited" };
@@ -130,15 +138,15 @@ function applyControl(db: DatabaseSync, input: Reply, grantId: string, now: numb
   const choice = db.prepare(`
     SELECT a.outbox_id, a.run_id, a.action, a.revision, a.run_version, s.encrypted, v.commit_sha, p.mode
     FROM wa_actions a JOIN wa_outbox o ON o.id = a.outbox_id
-    JOIN wa_outbox p ON p.id = a.source_id AND p.run_id = a.run_id AND p.revision = a.revision
+    LEFT JOIN wa_outbox p ON p.id = a.source_id AND p.run_id = a.run_id AND p.revision = a.revision
     JOIN wa_revisions v ON v.run_id = a.run_id AND v.revision = a.revision
     LEFT JOIN wa_selections s ON s.outbox_id = o.id
     WHERE a.digest = ? AND a.used_event_id IS NULL AND a.expires_ms > ?
       AND o.endpoint_id = ? AND o.grant_id = ? AND o.wamid = ? AND o.state = 'accepted'
-      AND p.grant_id = o.grant_id AND p.endpoint_id = o.endpoint_id AND p.state = 'accepted'
-      AND (p.effect_key GLOB 'proof/*' OR p.effect_key GLOB 'resend/*')
-      AND NOT EXISTS (SELECT 1 FROM wa_events e WHERE e.kind = 'status:failed'
-        AND e.endpoint_id = o.endpoint_id AND e.wamid IN (o.wamid, p.wamid))
+      AND o.delivery IS NOT 'failed'
+      AND ((a.action = 'select' AND a.source_id IS NULL) OR
+        (p.grant_id = o.grant_id AND p.endpoint_id = o.endpoint_id AND p.state = 'accepted'
+          AND p.delivery IS NOT 'failed' AND (p.effect_key GLOB 'proof/*' OR p.effect_key GLOB 'resend/*')))
       AND ((a.action = 'select' AND o.run_id IS NULL AND o.effect_key GLOB 'select/*' AND s.expires_ms > ?)
         OR (a.action IN ('approve','close') AND p.mode = 'session' AND o.run_id = a.run_id AND o.revision = a.revision
           AND o.effect_key GLOB 'confirm/*'))
@@ -158,7 +166,7 @@ function applyControl(db: DatabaseSync, input: Reply, grantId: string, now: numb
   if (choice.action === "select") {
     const text = unseal(["selection", prompt, grantId], choice.encrypted as Uint8Array, input.encryption);
     db.prepare("DELETE FROM wa_selections WHERE outbox_id = ?").run(prompt);
-    if (choice.mode === "template" && !["desktop", "mobile"].includes(feedbackKind(text))) return { decision: "invalid_action" };
+    if (choice.mode !== "session" && !["desktop", "mobile"].includes(feedbackKind(text))) return { decision: "invalid_action" };
     const result = feedback(db, input, owner, text);
     audit(db, now, requester.memberId, "select", runId, result.decision, "prompt_choice");
     return result;
@@ -199,8 +207,7 @@ export function routeReply(db: DatabaseSync, input: Reply, now = Date.now()): Re
       SELECT id, run_id, revision, effect_key, mode FROM wa_outbox o
       WHERE endpoint_id = ? AND grant_id = ? AND wamid = ? AND state = 'accepted' AND revision IS NOT NULL
         AND (effect_key GLOB 'proof/*' OR effect_key GLOB 'resend/*' OR effect_key GLOB 'recovery/*')
-        AND NOT EXISTS (SELECT 1 FROM wa_events e WHERE e.endpoint_id = o.endpoint_id
-          AND e.kind = 'status:failed' AND e.wamid = o.wamid)
+        AND o.delivery IS NOT 'failed'
     `).get(scope.endpointId, grantId, input.quoted);
     if (!quoted) return { decision: "unknown_quote" };
     const owner = authorizeRun(db, { ...input, runId: String(quoted.run_id) }, now);
@@ -220,6 +227,7 @@ export function routeReply(db: DatabaseSync, input: Reply, now = Date.now()): Re
   const browse = text.match(/^requests(?:\s+([1-9]\d{0,3}))?$/i);
   if (!browse && (kind === "unsupported" || kind === "close")) return { decision: "unsupported" };
   const page = Number(browse?.[1] ?? 1);
+  const resend = Boolean(browse) || kind === "mobile" || kind === "desktop";
   // Count busy requests and ones closed after this message was written, even if only one is editable.
   const live = db.prepare(`
     SELECT count(*) AS n FROM wa_runs r JOIN runs s ON s.id = r.run_id
@@ -228,24 +236,26 @@ export function routeReply(db: DatabaseSync, input: Reply, now = Date.now()): Re
   `).get(grantId, providerMs, new Date(providerMs).toISOString());
   const candidates = db.prepare(`
     SELECT r.run_id AS runId, r.version, r.revision, r.pr_number AS number,
-      p.id AS source, p.updated_ms AS sent
+      p.id AS source, coalesce(p.updated_ms, v.created_ms) AS sent
     FROM wa_runs r JOIN runs s ON s.id = r.run_id
-    JOIN wa_outbox p ON p.id = (
+    JOIN wa_revisions v ON v.run_id = r.run_id AND v.revision = r.revision
+    LEFT JOIN wa_outbox p ON p.id = (
       SELECT o.id FROM wa_outbox o WHERE o.run_id = r.run_id AND o.revision = r.revision
         AND o.grant_id = r.grant_id AND o.endpoint_id = ? AND o.state = 'accepted'
-        AND (o.mode = 'session' OR ? = 1)
+        AND o.mode = 'session'
         AND (o.effect_key GLOB 'proof/*' OR o.effect_key GLOB 'resend/*')
-        AND NOT EXISTS (SELECT 1 FROM wa_events e WHERE e.kind = 'status:failed'
-          AND e.endpoint_id = o.endpoint_id AND e.wamid = o.wamid)
+        AND o.delivery IS NOT 'failed'
       ORDER BY o.updated_ms DESC, o.rowid DESC LIMIT 1
     )
     WHERE r.grant_id = ? AND r.repo_id = ? AND r.active_job_id IS NULL AND r.closed_ms IS NULL
+      AND (p.id IS NOT NULL OR ? = 1)
+      AND (? = 0 OR NOT EXISTS (${unsettledPreview} AND run_id = r.run_id AND revision = r.revision))
       AND s.surface = 'whatsapp' AND s.status = 'proof' AND r.pr_number IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM wa_approvals a WHERE a.run_id = r.run_id
         AND a.revision = r.revision AND a.handoff <> 'blocked')
     ORDER BY r.pr_number DESC LIMIT 11 OFFSET ?
-  `).all(scope.endpointId, browse || kind === "mobile" || kind === "desktop" || kind === "approve" ? 1 : 0,
-    grantId, scope.repoId, (page - 1) * 10) as (Binding & { number: number; sent: number })[];
+  `).all(scope.endpointId, grantId, scope.repoId, Number(resend), Number(resend),
+    (page - 1) * 10) as (Binding & { number: number; sent: number })[];
   const choices = candidates.flatMap(candidate => {
     const owner = authorizeRun(db, { ...input, runId: candidate.runId }, now);
     return owner && ready(db, owner) ? [{ ...candidate, owner, summary: owner.run.lastSummary ?? "" }] : [];

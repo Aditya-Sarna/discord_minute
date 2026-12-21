@@ -15,13 +15,15 @@ export function openDb(file?: string): DatabaseSync {
   const path = file ?? resolve(dataDir(), "minute.sqlite");
   if (path !== ":memory:") mkdirSync(resolve(path, ".."), { recursive: true });
   const opened = new DatabaseSync(path);
+  const previous = db;
   try {
     initialize(opened);
+    migrateWhatsApp(opened);
   } catch (error) {
+    db = previous;
     opened.close();
     throw error;
   }
-  db = opened;
   return opened;
 }
 
@@ -74,7 +76,7 @@ function initialize(opened: DatabaseSync) {
       received_at TEXT NOT NULL
     );
   `);
-  migrateWhatsApp(opened);
+  db = opened;
 }
 
 export function closeDb() {

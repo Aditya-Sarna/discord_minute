@@ -3,11 +3,12 @@ import { createHmac } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { day } from "../../src/whatsapp/delivery.js";
 import { handoffOnce, recoverHandoffs } from "../../src/whatsapp/handoff.js";
 import { checkOutcome } from "../../src/whatsapp/outcomes.js";
 import { pruneRecords } from "../../src/whatsapp/retention.js";
-import { day } from "../../src/whatsapp/delivery.js";
 import { grantRequester, issueInvitation, revokeRequester } from "../../src/whatsapp/identity.js";
+import { dispatchOne } from "../../src/whatsapp/transport.js";
 import { workOnce } from "../../src/whatsapp/worker.js";
 import { config, message, payload, scope, sender, time } from "./fixture.js";
 import { pilot, reply, setup } from "./preview-fixture.js";
@@ -129,14 +130,19 @@ test("only a signed, matching GitHub callback wakes a check, then one verified o
     if (old === undefined) delete process.env.GITHUB_TOKEN;
     else process.env.GITHUB_TOKEN = old;
   });
+  let merged: boolean | undefined;
   t.mock.method(globalThis, "fetch", async (url: string) => {
     if (!url.endsWith("/pulls/10")) return Response.json({ id: 4 });
     return Response.json({
-      number: 10, state: "closed", merged: true,
+      number: 10, state: "closed", merged,
       head: { ref: runId, repo: { id: 4 }, sha: "1".repeat(40) },
       base: { ref: pilot.playground.github.defaultBranch, repo: { id: 4 } },
     });
   });
+  await checkOutcome(db, pilot);
+  assert.equal(db.prepare("SELECT 1 FROM wa_outcomes").get(), undefined);
+  merged = true;
+  await callback("confirmed");
   await checkOutcome(db, pilot);
   await callback("late");
   await checkOutcome(db, pilot, async () => "closed");
@@ -191,6 +197,33 @@ test("wrong sender, forged, expired, forwarded, mismatched and textual confirmat
   assert.equal(db.prepare("SELECT count(*) n FROM jobs").get()?.n, 1);
 });
 
+test("a failed prompt cannot approve until stronger delivery evidence arrives for the same message", async t => {
+  const { db, deliver, dispatch, sent, receipt, runId } = await first(t);
+  await deliver(reply("ask", "APPROVE"));
+  await receipt(1, "failed");
+  await receipt(1, "read");
+  await dispatch();
+  const id = sent[1].interactive!.action.buttons[0].reply.id;
+  await receipt(2, "failed");
+  await deliver(tap("too-early", id));
+  assert.equal(db.prepare("SELECT 1 FROM wa_approvals").get(), undefined);
+  await receipt(2, "delivered");
+  await deliver(tap("ok", id));
+  const gh = github(runId);
+  await handoffOnce(db, pilot, gh.connect);
+  assert.equal(gh.comments.length, 1);
+  assert.equal(db.prepare("SELECT handoff FROM wa_approvals").get()?.handoff, "done");
+});
+
+test("a second START after confirmation preserves sign-off for the same version", async t => {
+  const { db, runId, id, deliver } = await approval(t);
+  await deliver(tap("ok", id), message("again", "START", 9));
+  const gh = github(runId);
+  await handoffOnce(db, pilot, gh.connect);
+  assert.equal(gh.comments.length, 1);
+  assert.equal(db.prepare("SELECT handoff FROM wa_approvals").get()?.handoff, "done");
+});
+
 test("an intervening edit permanently invalidates approval even if the edit fails", async t => {
   const { db, deliver, id } = await approval(t);
   await deliver(reply("edit", "darker"), tap("lost-race", id));
@@ -213,6 +246,49 @@ test("a failed enqueue rolls back the approval, audit, control consumption and i
   db.exec("DROP TRIGGER fail_handoff");
   assert.equal((await post(raw)).statusCode, 200);
   assert.equal(db.prepare("SELECT count(*) n FROM wa_approvals").get()?.n, 1);
+});
+
+for (const reason of ["closed window", "failed receipt"]) {
+  test(`REQUESTS retrieves the stored preview after a ${reason} without enabling unseen edits`, async t => {
+    const { db, deliver, dispatch, sent, makePreview, receipt } = await setup(t);
+    await workOnce(db, pilot, async () => makePreview(1));
+    if (reason === "closed window") db.prepare("UPDATE wa_contacts SET last_user_ms=?").run(Date.now() - day);
+    await dispatch();
+    if (reason === "failed receipt") await receipt(1, "failed");
+    const count = sent.length;
+    await deliver(message("edit", "make it darker", 4), message("approve", "APPROVE", 5), message("list", "REQUESTS", 6));
+    assert.equal(db.prepare("SELECT 1 FROM jobs WHERE type='iterate'").get(), undefined);
+    assert.equal(db.prepare("SELECT 1 FROM wa_actions WHERE action='approve'").get(), undefined);
+    assert.equal(db.prepare("SELECT source_id FROM wa_actions WHERE action='select'").get()?.source_id, null);
+    await dispatch();
+    const rows = sent[count].interactive!.action.sections[0].rows;
+    assert.deepEqual(rows.map(row => row.title), ["#10 · v1"]);
+    await deliver(tap("choose", rows[0].id, count + 1, "list"), tap("reuse", rows[0].id, count + 1, "list"));
+    await dispatch();
+    await dispatch();
+    assert.equal(sent.length, count + 2);
+    assert.match(sent[count + 1].image!.caption, /Preview 1 · desktop/);
+    await deliver(reply("valid-edit", "darker", count + 2));
+    assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE type='iterate'").get()?.n, 1);
+  });
+}
+
+test("RESEND recovers a suppressed proof once and never retries a pending or uncertain send", async t => {
+  const { db, deliver, dispatch, sent, makePreview, graph } = await setup(t);
+  const offset = day / 1000;
+  t.mock.timers.enable({ apis: ["Date"], now: (time + offset + 6) * 1000 });
+  await workOnce(db, pilot, async () => makePreview(1));
+  await dispatch();
+  assert.equal(db.prepare("SELECT state FROM wa_outbox WHERE revision=1").get()?.state, "suppressed");
+  t.mock.timers.tick(5000);
+  await deliver(message("get", "RESEND", offset + 7), message("again", "RESEND", offset + 8));
+  assert.equal(db.prepare("SELECT count(*) n FROM wa_outbox WHERE state='pending'").get()?.n, 1);
+  await dispatchOne(db, pilot, { ...graph, send: async () => ({ state: "unknown" }) });
+  assert.equal(db.prepare("SELECT state FROM wa_outbox WHERE effect_key GLOB 'resend/*'").get()?.state, "unknown");
+  await deliver(message("retry", "RESEND", offset + 9), message("browse", "REQUESTS", offset + 10));
+  await dispatch();
+  assert.equal(sent.length, 0);
+  assert.equal(db.prepare("SELECT 1 FROM wa_outbox WHERE state='pending'").get(), undefined);
 });
 
 test("a clear single request accepts feedback while an unknown quote never falls back to it", async t => {
@@ -289,6 +365,62 @@ test("recovery after lost GitHub responses reconciles without repeating either r
   assert.equal(gh.ready.length, 1);
   assert.equal(db.prepare("SELECT handoff FROM wa_approvals").get()?.handoff, "done");
 });
+
+for (const lost of [false, true]) {
+  test(`a PR closed immediately after ready reaches the outcome poll with ${lost ? "a lost" : "a successful"} response`, async t => {
+    const { db, deliver, runId, id, sent, dispatch } = await approval(t);
+    const gh = github(runId);
+    const { markReady } = gh.api;
+    gh.api.markReady = async node => {
+      await markReady(node);
+      gh.head.open = false;
+      if (lost) throw new Error("lost response");
+    };
+    await deliver(tap("ok", id));
+    await handoffOnce(db, pilot, gh.connect);
+    db.exec("UPDATE jobs SET available_at=0 WHERE type='handoff'");
+    await handoffOnce(db, pilot, gh.connect);
+    assert.equal(gh.comments.length, 1);
+    assert.deepEqual(gh.ready, ["pr-node"]);
+    assert.equal(db.prepare("SELECT handoff FROM wa_approvals").get()?.handoff, "done");
+    await dispatch();
+    assert.equal(sent.length, 2);
+    let polls = 0;
+    const outcome = lost ? "closed" : "merged";
+    await checkOutcome(db, pilot, async () => { polls++; return outcome; });
+    await checkOutcome(db, pilot, async () => { polls++; return outcome; });
+    await dispatch();
+    assert.equal(polls, 1);
+    assert.equal(sent.length, 3);
+    assert.match(sent[2].text!.body, lost ? /without merging/ : /Engineering merged/);
+  });
+}
+
+for (const reason of ["changed SHA", "missing review", "closed before sign-off"]) {
+  test(`a closed PR with ${reason} cannot report a successful handoff`, async t => {
+    const { db, deliver, runId, id } = await approval(t);
+    const gh = github(runId);
+    const { markReady } = gh.api;
+    if (reason === "closed before sign-off") gh.head.open = false;
+    gh.api.markReady = async node => {
+      await markReady(node);
+      gh.head.open = false;
+      if (reason === "changed SHA") gh.head.sha = "9".repeat(40);
+      else gh.api.hasReview = async () => false;
+      throw new Error("lost response");
+    };
+    await deliver(tap("ok", id));
+    for (let i = 0; i < 3; i++) {
+      db.exec("UPDATE jobs SET available_at=0 WHERE type='handoff'");
+      await handoffOnce(db, pilot, gh.connect);
+    }
+    const before = reason === "closed before sign-off";
+    assert.equal(gh.comments.length, before ? 0 : 1);
+    assert.equal(gh.ready.length, before ? 0 : 1);
+    assert.equal(db.prepare("SELECT handoff FROM wa_approvals").get()?.handoff, before ? "blocked" : "unknown");
+    await checkOutcome(db, pilot, async () => assert.fail("unverified closure"));
+  });
+}
 
 test("lost sign-off without a matching GitHub review becomes unknown and never repeats", async t => {
   const { db, deliver, runId, id } = await approval(t);

@@ -73,14 +73,13 @@ function authorized(db: DatabaseSync, pilot: Pilot, work: Work, intent: Intent) 
       AND c.action = 'approve' AND c.run_version = ? AND v.commit_sha = ? AND v.proof_key = ?
       AND o.grant_id = ? AND p.grant_id = o.grant_id AND o.endpoint_id = e.endpoint_id AND p.endpoint_id = e.endpoint_id
       AND o.state = 'accepted' AND p.state = 'accepted' AND p.mode = 'session'
-      AND NOT EXISTS (SELECT 1 FROM wa_events f WHERE f.endpoint_id = e.endpoint_id
-        AND f.kind = 'status:failed' AND f.wamid IN (p.wamid, o.wamid))
+      AND p.delivery IS NOT 'failed' AND o.delivery IS NOT 'failed'
   `).get(work.eventId, work.runId, intent.revision, work.id, work.attempts + 1, intent.version - 1,
     intent.sha, work.proofKey, work.grantId);
   if (valid) return owner.run;
 }
 
-function settle(db: DatabaseSync, pilot: Pilot, work: Work, intent: Intent | undefined, outcome: Outcome) {
+function settle(db: DatabaseSync, pilot: Pilot, work: Work, intent: Intent | undefined, outcome: Outcome, closed: boolean) {
   const run = intent && authorized(db, pilot, work, intent);
   if (!run && outcome === "done") outcome = "unknown";
   const changed = db.prepare(`UPDATE jobs SET status = ?, error = ?
@@ -107,6 +106,9 @@ function settle(db: DatabaseSync, pilot: Pilot, work: Work, intent: Intent | und
     WHERE run_id = ? AND active_job_id = ? AND version = ?`).run(work.runId, work.id, intent.version);
   run.status = outcome === "done" ? "handed_off" : "proof";
   saveRun(run, db);
+  // A closed PR is already past the ready notification. The outcome poll will
+  // verify the merged flag and send the appropriate terminal message.
+  if (closed && outcome === "done") return;
   const chat = whatsappAdapter(db, pilot.keys.encryption, {
     grantId: work.grantId, runId: work.runId, revision: work.revision, effectKey: String(work.revision),
   });
@@ -126,7 +128,7 @@ export async function handoffOnce(db: DatabaseSync, pilot: Pilot, connect = hand
   } catch {
     // Malformed persisted input must not leave this job running across every restart.
   }
-  const finish = (result: Outcome) => immediate(db, () => settle(db, pilot, work, intent, result));
+  const finish = (result: Outcome, closed = false) => immediate(db, () => settle(db, pilot, work, intent, result, closed));
   if (!intent) return finish("unknown");
   const uncertain = () => intent.phase === "verify" ? "blocked" : "unknown";
   const current = () => authorized(db, pilot, work, intent);
@@ -152,8 +154,11 @@ export async function handoffOnce(db: DatabaseSync, pilot: Pilot, connect = hand
     const github = await connect(pilot, intent.prNumber);
     const marker = createHash("sha256").update(work.eventId).digest("hex");
     const body = `Visual sign-off for preview ${intent.revision} at commit ${intent.sha} only. Engineering review and merge are still required.\n\n<!-- minute:${marker} -->`;
+    // Only a checkpointed ready operation can reconcile a closed, non-draft PR.
+    // In that phase the workflow can only read, never comment or mark ready again.
     const matches = (head: Awaited<ReturnType<typeof github.head>>) =>
-      head.open && head.number === intent.prNumber && head.repoId === pilot.repoId && head.baseRepoId === pilot.repoId &&
+      (head.open || (intent.phase === "ready" && head.open === false && head.draft === false)) &&
+      head.number === intent.prNumber && head.repoId === pilot.repoId && head.baseRepoId === pilot.repoId &&
       head.branch === work.runId && head.base === pilot.playground.github.defaultBranch && head.sha === intent.sha &&
       typeof head.draft === "boolean" && Boolean(head.node);
 
@@ -174,7 +179,7 @@ export async function handoffOnce(db: DatabaseSync, pilot: Pilot, connect = hand
       head = await github.head();
       if (!matches(head) || head.draft) throw new Error("Ready state not confirmed");
     }
-    finish("done");
+    finish("done", !head.open);
   } catch {
     if (work.attempts >= 2 || !current()) return finish(uncertain());
     db.prepare(`UPDATE jobs SET status = 'queued', available_at = ?, error = 'handoff_reconcile'

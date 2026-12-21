@@ -5,7 +5,7 @@ import type { Run } from "../types.js";
 import { activeRecipient, type Pilot } from "./access.js";
 import { whatsappAdapter } from "./adapter.js";
 import { hasStopReview } from "./consent.js";
-import { authorizeRun } from "./events.js";
+import { authorizeRun, ownedRun } from "./events.js";
 import { audit, endpointId, seal, unseal, type Scope } from "./identity.js";
 import { buildPreview, publishedPreview, type Candidate, type Preview } from "./preview.js";
 import { immediate } from "./schema.js";
@@ -14,6 +14,7 @@ type Work = {
   id: string; runId: string; grantId: string; version: number; revision: number;
   type: "start" | "iterate"; payload: string; providerMs: number; previousSha: string | null;
   attempts: number; candidate: Uint8Array | null; sha: string | null; proofKey: string | null;
+  recheck: number;
 };
 
 function pick(db: DatabaseSync, pilot: Pilot) {
@@ -23,7 +24,8 @@ function pick(db: DatabaseSync, pilot: Pilot) {
     const work = db.prepare(`
       SELECT j.id, j.run_id AS runId, j.type, j.payload, r.grant_id AS grantId,
         r.version, r.revision, v.commit_sha AS previousSha, e.provider_ms AS providerMs, j.attempts,
-        p.encrypted AS candidate, p.commit_sha AS sha, p.proof_key AS proofKey
+        p.encrypted AS candidate, p.commit_sha AS sha, p.proof_key AS proofKey,
+        j.error IS 'publication_recheck' AS recheck
       FROM jobs j JOIN wa_runs r ON r.active_job_id = j.id AND r.run_id = j.run_id
       JOIN wa_events e ON e.job_id = j.id AND e.kind = 'inbound'
       JOIN wa_grants g ON g.id = r.grant_id
@@ -41,14 +43,17 @@ function pick(db: DatabaseSync, pilot: Pilot) {
 
 function authorized(db: DatabaseSync, pilot: Pilot, work: Work) {
   const access = activeRecipient(db, pilot, work.grantId);
-  if (!access || work.providerMs <= (access.requester.consentMs ?? 0)) return;
-  const owner = authorizeRun(db, {
+  if (!access || (work.recheck && !work.candidate)) return;
+  const request = work.providerMs > (access.requester.consentMs ?? 0) && authorizeRun(db, {
     ...access, runId: work.runId, providerMs: work.providerMs, lookupKey: pilot.keys.lookup,
   });
-  if (owner?.version !== work.version || owner.activeJobId !== work.id || owner.revision !== work.revision ||
+  // A scoped operator may verify the existing checkpoint after a consent gap.
+  // Keep the live grant and job checks, and never resume a stale request.
+  const owner = request || (work.recheck ? ownedRun(db, access.scope, access.requester, work.runId) : undefined);
+  if (owner?.closedMs !== null || owner.version !== work.version || owner.activeJobId !== work.id || owner.revision !== work.revision ||
       owner.run.status !== (work.type === "start" ? "classifying" : "working") ||
       (work.type === "iterate") !== Boolean(work.previousSha)) return;
-  return owner.run;
+  return { run: owner.run, deliver: Boolean(request) };
 }
 
 type Claim = Pick<Work, "id" | "runId" | "version" | "revision">;
@@ -79,7 +84,8 @@ export function recheckPublication(db: DatabaseSync, scope: Scope, runId: string
     `).get(runId, scope.endpointId, scope.playgroundId, scope.repoId);
     if (!job) throw new Error("No unresolved WhatsApp publication in scope");
     db.prepare("UPDATE wa_publications SET state = 'checking' WHERE job_id = ?").run(job.id);
-    db.prepare("UPDATE jobs SET status = 'queued', available_at = ? WHERE id = ?").run(Date.now(), job.id);
+    db.prepare("UPDATE jobs SET status = 'queued', available_at = ?, error = 'publication_recheck' WHERE id = ?")
+      .run(Date.now(), job.id);
     audit(db, Date.now(), operator, "preview", runId, "queued", "publication_recheck");
   });
 }
@@ -161,7 +167,7 @@ export async function workOnce(db: DatabaseSync, pilot: Pilot, build = buildPrev
   let text = "";
   let timeout: NodeJS.Timeout | undefined;
   try {
-    const run = authorized(db, pilot, work);
+    const run = authorized(db, pilot, work)?.run;
     if (!run) throw new Error("Inactive WhatsApp job");
     text = work.type === "start" ? run.request : JSON.parse(work.payload).text;
     if (typeof text !== "string" || !text.trim()) throw new Error("Empty WhatsApp job");
@@ -191,11 +197,12 @@ export async function workOnce(db: DatabaseSync, pilot: Pilot, build = buildPrev
   }
 
   immediate(db, () => {
-    const run = authorized(db, pilot, work);
+    const authorization = authorized(db, pilot, work);
+    const run = authorization?.run;
     const publication = db.prepare("SELECT commit_sha, proof_key FROM wa_publications WHERE job_id = ?").get(work.id);
     if (publication && (!run || failed || !preview || publication.commit_sha !== preview.sha ||
         publication.proof_key !== preview.key)) {
-      return recoverPublication(db, work, Boolean(run) && work.attempts < 3);
+      return recoverPublication(db, work, Boolean(run) && !work.recheck && work.attempts < 3);
     }
     if (!run) return abandon(db, work, "inactive");
     if (failed || !preview) {
@@ -212,7 +219,7 @@ export async function workOnce(db: DatabaseSync, pilot: Pilot, build = buildPrev
     db.prepare(`INSERT INTO wa_revisions (run_id, revision, commit_sha, proof_key, created_ms, event_id)
       VALUES (?, ?, ?, ?, ?, (SELECT id FROM wa_events WHERE job_id = ?))`)
       .run(work.runId, revision, preview.sha, preview.key, Date.now(), work.id);
-    run.status = "proof";
+    run.status = authorization.deliver ? "proof" : "exited";
     run.prNumber = preview.number;
     run.prUrl = preview.url;
     run.iterationCount = revision - 1;
@@ -220,6 +227,10 @@ export async function workOnce(db: DatabaseSync, pilot: Pilot, build = buildPrev
     run.lastVisualOp = preview.lastOp;
     if (work.revision) run.request += "\n\nTweak: " + text;
     release(db, work, run, revision);
+    if (!authorization.deliver) {
+      audit(db, Date.now(), null, "preview", work.runId, "reconciled", "no_delivery");
+      return;
+    }
     const chat = whatsappAdapter(db, pilot.keys.encryption, { ...target, revision, effectKey: `${revision}/desktop` });
     void chat.postProof(preview.proof, run);
   });

@@ -109,11 +109,11 @@ function liveControls(db: DatabaseSync, id: string, controls: Controls, key: str
   const live = db.prepare(`
     SELECT a.action FROM wa_actions a JOIN wa_outbox o ON o.id = a.outbox_id
     JOIN wa_runs r ON r.run_id = a.run_id AND r.grant_id = o.grant_id
-    JOIN wa_outbox p ON p.id = a.source_id AND p.run_id = r.run_id AND p.revision = a.revision
+    LEFT JOIN wa_outbox p ON p.id = a.source_id AND p.run_id = r.run_id AND p.revision = a.revision
     WHERE a.outbox_id = ? AND a.digest = ? AND a.expires_ms > ? AND a.used_event_id IS NULL
       AND r.closed_ms IS NULL AND r.active_job_id IS NULL AND r.version = a.run_version AND r.revision = a.revision
-      AND p.state = 'accepted' AND NOT EXISTS (SELECT 1 FROM wa_events e WHERE e.kind = 'status:failed'
-        AND e.endpoint_id = p.endpoint_id AND e.wamid = p.wamid)
+      AND ((a.action = 'select' AND a.source_id IS NULL) OR
+        (p.state = 'accepted' AND p.delivery IS NOT 'failed' AND p.endpoint_id = o.endpoint_id AND p.grant_id = o.grant_id))
   `);
   const action = (token: string) => live.get(id, actionDigest(token), Date.now())?.action;
   if ("rows" in controls) {

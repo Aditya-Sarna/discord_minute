@@ -27,8 +27,11 @@ export async function handoffRepository(pilot: Pilot, number: number) {
   return {
     async head() {
       const { data } = await github.pulls.get(pr);
+      if (data.state !== "closed" && (data.state !== "open" || data.merged)) {
+        throw new Error("Unrecognized GitHub pull request state");
+      }
       return {
-        node: data.node_id, number: data.number, open: data.state === "open" && !data.merged,
+        node: data.node_id, number: data.number, open: data.state === "open",
         draft: data.draft, sha: data.head.sha, branch: data.head.ref, base: data.base.ref,
         repoId: String(data.head.repo?.id), baseRepoId: String(data.base.repo.id),
       };
