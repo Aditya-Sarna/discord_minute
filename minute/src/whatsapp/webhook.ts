@@ -9,6 +9,7 @@ import { acceptReceipt, startRequest } from "./events.js";
 import { routeReply } from "./routing.js";
 import { deliveryStatus } from "./outbox.js";
 import { recordGithubCallback } from "./outcomes.js";
+import { confirmMedia, queueMedia } from "./media.js";
 import { audit, endpointId, identityKeys, redeemInvitation, senderTag, type Destination, type IdentityKeys } from "./identity.js";
 
 const route = "/webhooks/whatsapp";
@@ -16,6 +17,7 @@ const maxBodyBytes = 3 * 1024 * 1024;
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
 type Settings = {
+  media: boolean;
   destination: Destination;
   keys: IdentityKeys;
   playground?: { playgroundId: string; repoId: string };
@@ -36,6 +38,7 @@ const messageSchema = z.object({
   id: z.string(), timestamp: z.string(), type: z.string(),
   from_user_id: z.string().nullish(),
   group_id: z.unknown(), context: z.unknown(),
+  image: z.unknown(), audio: z.unknown(), document: z.unknown(),
   text: z.object({ body: z.string() }).optional(),
   button: z.object({ payload: z.string() }).optional(),
   interactive: z.object({
@@ -71,7 +74,10 @@ function handleMessage(db: DatabaseSync, settings: Settings, message: Message, c
     const button = message.type === "button" ? message.button?.payload : message.type === "interactive" ?
       message.interactive?.button_reply?.id : undefined;
     const list = message.type === "interactive" ? message.interactive?.list_reply?.id : undefined;
-    const decision = preferenceFor(body ?? button ?? "");
+    const attachment = message.type === "image" ? message.image : message.type === "audio" ? message.audio :
+      message.type === "document" ? message.document : undefined;
+    const caption = z.object({ caption: z.string() }).safeParse(attachment);
+    const decision = preferenceFor(body ?? button ?? (caption.success ? caption.data.caption : ""));
     const bsuid = directSender(message, contacts);
     const tag = bsuid && senderTag(endpoint, bsuid, keys.lookup);
     if (!bsuid || !tag) {
@@ -115,13 +121,18 @@ function handleMessage(db: DatabaseSync, settings: Settings, message: Message, c
       }).safeParse(message.context);
       if (!quote.success) return { decision: "unsupported" };
       const quoted = quote.data.id;
+      if (settings.media && attachment) return queueMedia(db, { ...input, quoted }, message.type, attachment, now);
       if (body) return routeReply(db, { ...input, quoted }, now);
       const kind = list ? "list" : "button";
       const id = list ?? button;
       if (message.type !== "interactive" || !id || (list && button) ||
           (message.interactive?.type && message.interactive.type !== kind + "_reply")) return { decision: "unsupported" };
+      if (settings.media && kind === "button" && id.startsWith("media.")) {
+        return confirmMedia(db, { ...input, quoted }, id, now);
+      }
       return routeReply(db, { ...input, quoted, control: { kind, id } }, now);
     }
+    if (settings.media && attachment) return queueMedia(db, input, message.type, attachment, now);
     if (!body) return { decision: "unsupported" };
     const request = body.match(/^new\s+([\s\S]+)$/i);
     if (!request) return routeReply(db, input, now);
@@ -187,7 +198,7 @@ export function registerWhatsAppWebhook(app: FastifyInstance, db: DatabaseSync, 
   if (!secret || !verifyToken || secret === verifyToken || !Object.values(destination).every(id => /^\d+$/.test(id))) {
     throw new Error("Configure distinct WhatsApp webhook secrets and valid app, WABA and phone number IDs");
   }
-  const settings: Settings = { destination, keys: identityKeys(env) };
+  const settings: Settings = { destination, keys: identityKeys(env), media: env.WHATSAPP_MEDIA_ENABLED === "true" };
   const playgroundId = env.WHATSAPP_PLAYGROUND_ID;
   const repoId = env.WHATSAPP_REPO_ID;
   if (playgroundId && repoId && /^\d+$/.test(repoId)) {

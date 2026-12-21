@@ -5,6 +5,8 @@ import type { Pilot } from "./access.js";
 import { templatesFrom } from "./delivery.js";
 import { handoffOnce, recoverHandoffs } from "./handoff.js";
 import { checkOutcome } from "./outcomes.js";
+import { expireMedia, processMedia } from "./media.js";
+import { mediaProcessor } from "./media-files.js";
 import { cloudApi, dispatchOne } from "./transport.js";
 import { recoverPreviewJobs, workOnce } from "./worker.js";
 
@@ -14,6 +16,7 @@ export function registerPilot(app: FastifyInstance, db: DatabaseSync, pilot: Pil
   if (!token) return;
   const delivery = { ...pilot, templates: templatesFrom(env) };
   const graph = cloudApi(pilot.destination.phoneNumberId, env.WHATSAPP_GRAPH_API_VERSION ?? "", token);
+  const extract = env.WHATSAPP_MEDIA_ENABLED === "true" ? mediaProcessor(env) : undefined;
   let stopping = false;
   const tasks = new Set<Promise<void>>();
   const timers: NodeJS.Timeout[] = [];
@@ -34,9 +37,11 @@ export function registerPilot(app: FastifyInstance, db: DatabaseSync, pilot: Pil
   app.addHook("onReady", async () => {
     recoverPreviewJobs(db);
     recoverHandoffs(db);
+    expireMedia(db, true);
+    if (extract) poll("media", () => processMedia(db, pilot, extract));
     const expire = db.prepare("DELETE FROM wa_selections WHERE expires_ms <= ?");
     expire.run(Date.now());
-    poll("expiry", async () => { expire.run(Date.now()); }, 60_000);
+    poll("expiry", async () => { expire.run(Date.now()); expireMedia(db); }, 60_000);
     poll("preview", () => workOnce(db, pilot));
     poll("handoff", () => handoffOnce(db, pilot));
     poll("outcomes", () => checkOutcome(db, pilot), 2_000);

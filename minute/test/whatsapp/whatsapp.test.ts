@@ -27,7 +27,7 @@ test("WhatsApp migration is atomic and repeatable over an existing database", ()
     db.exec("DROP TABLE wa_outbox");
     migrateWhatsApp(db);
     migrateWhatsApp(db);
-    assert.equal(db.prepare("SELECT count(*) AS count FROM wa_schema_versions").get()?.count, 6);
+    assert.equal(db.prepare("SELECT count(*) AS count FROM wa_schema_versions").get()?.count, 7);
     assert.equal(db.prepare("SELECT id FROM runs").get()?.id, "legacy");
     assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
   } finally {
