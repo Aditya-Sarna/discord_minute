@@ -20,6 +20,20 @@ test("customer window is half-open and rejects future and missing timestamps", (
   assert.equal(inWindow(now - day + 1, now), true);
 });
 
+test("outbox writes nest and roll back atomically without the Node transaction getter", async t => {
+  const { db, runId, grantId } = await setup(t);
+  const legacy = { exec: db.exec.bind(db), prepare: db.prepare.bind(db) } as typeof db;
+  const target = { runId, grantId, effectKey: "text/atomic" };
+  db.exec("BEGIN IMMEDIATE");
+  assert.throws(() => queueContent(legacy, Buffer.alloc(1), target, { text: "private" }));
+  assert.equal(db.prepare("SELECT 1 FROM wa_outbox WHERE effect_key=?").get(target.effectKey), undefined);
+  const id = queueContent(legacy, pilot.keys.encryption, target, { text: "private" });
+  assert.ok(db.prepare("SELECT 1 FROM wa_payloads WHERE outbox_id=?").get(id));
+  db.exec("ROLLBACK");
+  assert.equal(db.prepare("SELECT 1 FROM wa_outbox WHERE id=?").get(id), undefined);
+  assert.equal(db.prepare("SELECT 1 FROM wa_payloads WHERE outbox_id=?").get(id), undefined);
+});
+
 test("explicit throttling honors retry-after, retains the same intent and stops after three attempts", async t => {
   const { db, runId, grantId } = await setup(t);
   const id = queueContent(db, pilot.keys.encryption, { runId, grantId, effectKey: "text/test" }, { text: "hello" });

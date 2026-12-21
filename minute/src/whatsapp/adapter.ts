@@ -3,7 +3,6 @@ import type { DatabaseSync } from "node:sqlite";
 import type { ChatAdapter } from "../surfaces/types.js";
 import { seal } from "./identity.js";
 import { queueMessage } from "./outbox.js";
-import { immediate } from "./schema.js";
 
 export type View = "desktop" | "mobile";
 export type Choice = { id: string; title: string; description: string };
@@ -27,7 +26,10 @@ export function previewContent(revision: number, view: View, summary: string, pr
 
 /** The intent and its encrypted contents share the caller's transaction. */
 export function queueContent(db: DatabaseSync, key: Buffer, target: Target | Selection, content: Content): string {
-  const write = () => {
+  // A savepoint is atomic on its own and nests inside a webhook or worker
+  // transaction, including on Node versions without DatabaseSync.isTransaction.
+  db.exec("SAVEPOINT wa_message");
+  try {
     const payloadRef = randomUUID();
     const id = queueMessage(db, { ...target, payloadRef, dueMs: Date.now() });
     const encrypted = seal(["message", id, target.runId ?? target.grantId], JSON.stringify(content), key);
@@ -36,9 +38,12 @@ export function queueContent(db: DatabaseSync, key: Buffer, target: Target | Sel
       INSERT INTO wa_payloads (id, outbox_id, encrypted)
       SELECT payload_ref, id, ? FROM wa_outbox WHERE id = ? AND payload_ref = ? AND state = 'pending'
     `).run(encrypted, id, payloadRef);
+    db.exec("RELEASE wa_message");
     return id;
-  };
-  return db.isTransaction ? write() : immediate(db, write);
+  } catch (error) {
+    db.exec("ROLLBACK TO wa_message; RELEASE wa_message");
+    throw error;
+  }
 }
 
 /** Bind to one durable workflow step. IDs are local outbox IDs until Meta accepts the send. */
