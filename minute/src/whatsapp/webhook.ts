@@ -6,7 +6,7 @@ import { loadConfig } from "../config.js";
 import { inboundConsent, preferenceFor } from "./consent.js";
 import { acceptReceipt, startRequest } from "./events.js";
 import { deliveryStatus } from "./outbox.js";
-import { audit, endpointId, identityKeys, redeemInvitation, senderTag, type Destination, type IdentityKeys } from "./identity.js";
+import { audit, endpointId, identityKeys, receiptHorizonMs, redeemInvitation, senderTag, type Destination, type IdentityKeys } from "./identity.js";
 
 const route = "/webhooks/whatsapp";
 const maxBodyBytes = 3 * 1024 * 1024;
@@ -80,7 +80,7 @@ function handleMessage(db: DatabaseSync, settings: Settings, message: Message, c
     }
 
     const sender = { ...destination, bsuid };
-    const validTime = providerMs > 0 && providerMs <= now;
+    const validTime = providerMs > 0 && providerMs <= now && now - providerMs < receiptHorizonMs;
     const link = body?.match(/^link\s+(\S+)$/i);
     let binding: string | undefined;
     if (link && validTime && !message.context) {
