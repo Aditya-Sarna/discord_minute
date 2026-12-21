@@ -16,7 +16,7 @@ import { pilot, reply, setup } from "./preview-fixture.js";
 
 test("signed WhatsApp request through real desktop and phone captures to a single reviewed outcome",
   { timeout: 60_000 }, async t => {
-    if (!existsSync(chromium.executablePath())) return t.skip("Playwright Chromium is not installed");
+    if (!existsSync(chromium.executablePath()) && !process.env.CI) return t.skip("Playwright Chromium is not installed");
     const { db, root, runId, deliver, dispatch, sent, uploads } = await setup(t);
     const workspaceDir = join(root, "fixture");
     cpSync(fileURLToPath(new URL("../fixtures/mini-preview", import.meta.url)), workspaceDir, { recursive: true });
