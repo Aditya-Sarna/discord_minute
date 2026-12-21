@@ -3,9 +3,11 @@ import { createHmac } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { day } from "../../src/whatsapp/delivery.js";
 import { handoffOnce, recoverHandoffs } from "../../src/whatsapp/handoff.js";
 import { checkOutcome } from "../../src/whatsapp/outcomes.js";
 import { grantRequester, issueInvitation, revokeRequester } from "../../src/whatsapp/identity.js";
+import { dispatchOne } from "../../src/whatsapp/transport.js";
 import { workOnce } from "../../src/whatsapp/worker.js";
 import { config, message, payload, scope, sender, time } from "./fixture.js";
 import { pilot, reply, setup } from "./preview-fixture.js";
@@ -230,6 +232,49 @@ test("a failed enqueue rolls back the approval, audit, control consumption and i
   db.exec("DROP TRIGGER fail_handoff");
   assert.equal((await post(raw)).statusCode, 200);
   assert.equal(db.prepare("SELECT count(*) n FROM wa_approvals").get()?.n, 1);
+});
+
+for (const reason of ["closed window", "failed receipt"]) {
+  test(`REQUESTS retrieves the stored preview after a ${reason} without enabling unseen edits`, async t => {
+    const { db, deliver, dispatch, sent, makePreview, receipt } = await setup(t);
+    await workOnce(db, pilot, async () => makePreview(1));
+    if (reason === "closed window") db.prepare("UPDATE wa_contacts SET last_user_ms=?").run(Date.now() - day);
+    await dispatch();
+    if (reason === "failed receipt") await receipt(1, "failed");
+    const count = sent.length;
+    await deliver(message("edit", "make it darker", 4), message("approve", "APPROVE", 5), message("list", "REQUESTS", 6));
+    assert.equal(db.prepare("SELECT 1 FROM jobs WHERE type='iterate'").get(), undefined);
+    assert.equal(db.prepare("SELECT 1 FROM wa_actions WHERE action='approve'").get(), undefined);
+    assert.equal(db.prepare("SELECT source_id FROM wa_actions WHERE action='select'").get()?.source_id, null);
+    await dispatch();
+    const rows = sent[count].interactive!.action.sections[0].rows;
+    assert.deepEqual(rows.map(row => row.title), ["#10 · v1"]);
+    await deliver(tap("choose", rows[0].id, count + 1, "list"), tap("reuse", rows[0].id, count + 1, "list"));
+    await dispatch();
+    await dispatch();
+    assert.equal(sent.length, count + 2);
+    assert.match(sent[count + 1].image!.caption, /Preview 1 · desktop/);
+    await deliver(reply("valid-edit", "darker", count + 2));
+    assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE type='iterate'").get()?.n, 1);
+  });
+}
+
+test("RESEND recovers a suppressed proof once and never retries a pending or uncertain send", async t => {
+  const { db, deliver, dispatch, sent, makePreview, graph } = await setup(t);
+  const offset = day / 1000;
+  t.mock.timers.enable({ apis: ["Date"], now: (time + offset + 6) * 1000 });
+  await workOnce(db, pilot, async () => makePreview(1));
+  await dispatch();
+  assert.equal(db.prepare("SELECT state FROM wa_outbox WHERE revision=1").get()?.state, "suppressed");
+  t.mock.timers.tick(5000);
+  await deliver(message("get", "RESEND", offset + 7), message("again", "RESEND", offset + 8));
+  assert.equal(db.prepare("SELECT count(*) n FROM wa_outbox WHERE state='pending'").get()?.n, 1);
+  await dispatchOne(db, pilot, { ...graph, send: async () => ({ state: "unknown" }) });
+  assert.equal(db.prepare("SELECT state FROM wa_outbox WHERE effect_key GLOB 'resend/*'").get()?.state, "unknown");
+  await deliver(message("retry", "RESEND", offset + 9), message("browse", "REQUESTS", offset + 10));
+  await dispatch();
+  assert.equal(sent.length, 0);
+  assert.equal(db.prepare("SELECT 1 FROM wa_outbox WHERE state='pending'").get(), undefined);
 });
 
 test("a clear single request accepts feedback while an unknown quote never falls back to it", async t => {
