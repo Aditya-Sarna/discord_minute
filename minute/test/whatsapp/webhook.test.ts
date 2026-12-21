@@ -42,6 +42,22 @@ test("only authenticated raw JSON reaches storage and the GitHub parser stays sc
   assert.equal(github.statusCode, process.env.GITHUB_WEBHOOK_SECRET ? 401 : 200);
 });
 
+test("commands older than the receipt horizon cannot relink or restart work after a sweep", async t => {
+  const { db, enroll, deliver } = fixture(t);
+  await enroll();
+  await deliver(message("allow", "START", 4));
+  const old = -31 * 86_400;
+  const past = (time + old - 5) * 1000;
+  db.prepare("UPDATE wa_bindings SET linked_ms=?").run(past);
+  db.prepare("UPDATE wa_grants SET granted_ms=?").run(past);
+  db.prepare("UPDATE wa_contacts SET consent_ms=?, last_user_ms=NULL").run(past);
+  await deliver(message("obsolete", "NEW a stale request", old));
+  assert.equal(db.prepare("SELECT 1 FROM jobs").get(), undefined);
+  assert.equal(db.prepare("SELECT last_user_ms FROM wa_contacts").get()?.last_user_ms, null);
+  await deliver(message("old-stop", "STOP", old));
+  assert.equal(db.prepare("SELECT consent FROM wa_contacts").get()?.consent, "stopped");
+});
+
 test("absent secrets disable the route and incomplete configuration fails closed", async t => {
   const app = Fastify();
   const db = openDb(":memory:");
@@ -55,6 +71,14 @@ test("version 1 upgrades keep opt-outs and prevent old opt-ins from reversing th
   const { db, deliver, enroll } = fixture(t);
   await enroll();
   db.exec(`
+    DROP TABLE wa_publications;
+    DROP INDEX wa_revision_event;
+    ALTER TABLE wa_revisions DROP COLUMN event_id;
+    DROP INDEX wa_closed_runs;
+    DROP INDEX wa_proof_keys;
+    DROP INDEX wa_action_sources;
+    DROP INDEX wa_messages_age;
+    ALTER TABLE wa_runs DROP COLUMN scrubbed_ms;
     DROP TABLE wa_consent_events;
     DROP INDEX wa_pending_stops;
     DROP TRIGGER wa_media_revoked;

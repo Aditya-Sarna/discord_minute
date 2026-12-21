@@ -1,22 +1,24 @@
+import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import type { FastifyInstance } from "fastify";
 import { log } from "../logger.js";
+import { dataDir } from "../limits.js";
 import type { Pilot } from "./access.js";
-import { templatesFrom } from "./delivery.js";
+import { day, templatesFrom } from "./delivery.js";
 import { handoffOnce, recoverHandoffs } from "./handoff.js";
 import { checkOutcome } from "./outcomes.js";
 import { expireMedia, processMedia } from "./media.js";
 import { mediaProcessor } from "./media-files.js";
+import { pruneFiles, pruneRecords } from "./retention.js";
 import { cloudApi, dispatchOne } from "./transport.js";
 import { recoverPreviewJobs, workOnce } from "./worker.js";
 
 // A handoff or send for one run need not wait for another run's screenshot.
 export function registerPilot(app: FastifyInstance, db: DatabaseSync, pilot: Pilot, env: NodeJS.ProcessEnv) {
   const token = env.WHATSAPP_ACCESS_TOKEN?.trim();
-  if (!token) return;
-  const delivery = { ...pilot, templates: templatesFrom(env) };
-  const graph = cloudApi(pilot.destination.phoneNumberId, env.WHATSAPP_GRAPH_API_VERSION ?? "", token);
-  const extract = env.WHATSAPP_MEDIA_ENABLED === "true" ? mediaProcessor(env) : undefined;
+  const delivery = { ...pilot, templates: token ? templatesFrom(env) : undefined };
+  const graph = token && cloudApi(pilot.destination.phoneNumberId, env.WHATSAPP_GRAPH_API_VERSION ?? "", token);
+  const extract = token && env.WHATSAPP_MEDIA_ENABLED === "true" ? mediaProcessor(env) : undefined;
   let stopping = false;
   const tasks = new Set<Promise<void>>();
   const timers: NodeJS.Timeout[] = [];
@@ -35,13 +37,24 @@ export function registerPilot(app: FastifyInstance, db: DatabaseSync, pilot: Pil
     }, interval));
   }
   app.addHook("onReady", async () => {
-    recoverPreviewJobs(db);
-    recoverHandoffs(db);
     expireMedia(db, true);
-    if (extract) poll("media", () => processMedia(db, pilot, extract));
     const expire = db.prepare("DELETE FROM wa_selections WHERE expires_ms <= ?");
     expire.run(Date.now());
     poll("expiry", async () => { expire.run(Date.now()); expireMedia(db); }, 60_000);
+    // Ingress-only deployments also expire private data. Never sweep a different DB's files.
+    const root = dataDir();
+    if (db.location() === resolve(root, "minute.sqlite")) {
+      const maintain = async () => {
+        pruneRecords(db);
+        const counts = await pruneFiles(db, root);
+        if (counts.skipped) log.warn(counts, "WhatsApp cleanup skipped unsafe or unavailable paths");
+      };
+      poll("retention", maintain, day / 24);
+    }
+    if (!graph) return;
+    recoverPreviewJobs(db);
+    recoverHandoffs(db);
+    if (extract) poll("media", () => processMedia(db, pilot, extract));
     poll("preview", () => workOnce(db, pilot));
     poll("handoff", () => handoffOnce(db, pilot));
     poll("outcomes", () => checkOutcome(db, pilot), 2_000);

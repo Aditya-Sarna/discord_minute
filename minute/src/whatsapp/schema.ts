@@ -289,6 +289,25 @@ const mediaSchema = `
   END;
 `;
 
+const lifecycleSchema = `
+  ALTER TABLE wa_runs ADD COLUMN scrubbed_ms INTEGER;
+  ALTER TABLE wa_revisions ADD COLUMN event_id TEXT REFERENCES wa_events(id);
+  CREATE UNIQUE INDEX wa_revision_event ON wa_revisions(event_id);
+  CREATE INDEX wa_closed_runs ON wa_runs(closed_ms, scrubbed_ms);
+  CREATE INDEX wa_proof_keys ON wa_revisions(proof_key);
+  CREATE INDEX wa_action_sources ON wa_actions(source_id);
+  CREATE INDEX wa_messages_age ON wa_outbox(updated_ms) WHERE run_id IS NULL;
+  CREATE TABLE IF NOT EXISTS wa_publications (
+    job_id TEXT PRIMARY KEY NOT NULL REFERENCES jobs(id),
+    run_id TEXT NOT NULL UNIQUE REFERENCES wa_runs(run_id),
+    proof_key TEXT NOT NULL UNIQUE,
+    commit_sha TEXT NOT NULL,
+    encrypted BLOB NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('checking','unknown')),
+    created_ms INTEGER NOT NULL
+  );
+`;
+
 export function immediate<T>(db: DatabaseSync, action: () => T): T {
   db.exec("BEGIN IMMEDIATE");
   try {
@@ -305,7 +324,8 @@ export function migrateWhatsApp(db: DatabaseSync): void {
   immediate(db, () => {
     db.exec("CREATE TABLE IF NOT EXISTS wa_schema_versions (version INTEGER PRIMARY KEY, applied_ms INTEGER NOT NULL)");
     const versions = db.prepare("SELECT version FROM wa_schema_versions ORDER BY version").all();
-    const migrations = [schema, consentSchema, payloadSchema, routingSchema, deliverySchema, outcomeSchema, mediaSchema];
+    const migrations = [schema, consentSchema, payloadSchema, routingSchema, deliverySchema, outcomeSchema, mediaSchema,
+      lifecycleSchema];
     if (versions.length > migrations.length || versions.some((row, i) => row.version !== i + 1)) {
       throw new Error("Unsupported WhatsApp schema version");
     }

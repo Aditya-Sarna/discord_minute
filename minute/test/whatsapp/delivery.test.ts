@@ -4,6 +4,7 @@ import { queueContent } from "../../src/whatsapp/adapter.js";
 import { day, inWindow, templatesFrom } from "../../src/whatsapp/delivery.js";
 import { cloudApi, dispatchOne } from "../../src/whatsapp/transport.js";
 import { workOnce } from "../../src/whatsapp/worker.js";
+import { pilotStatus } from "../../src/whatsapp/status.js";
 import { change, message, time } from "./fixture.js";
 import { pilot, reply, setup } from "./preview-fixture.js";
 
@@ -67,6 +68,40 @@ test("signed status resolves an ambiguous send once and late events cannot regre
   assert.equal(db.prepare("SELECT last_user_ms FROM wa_contacts").get()?.last_user_ms, (time + 3) * 1000);
 });
 
+test("delivery evidence arriving before HTTP success is reconciled by scoped message ID", async t => {
+  const { db, post, runId, grantId, graph } = await setup(t);
+  const id = queueContent(db, pilot.keys.encryption, { runId, grantId, effectKey: "text/early" }, { text: "hello" });
+  await dispatchOne(db, pilot, { ...graph, send: async () => {
+    const statuses = ["delivered", "read", "sent"].map(status => ({
+      id: "wamid.fast", timestamp: String(time + 25), status,
+    }));
+    const result = await post(JSON.stringify({
+      object: "whatsapp_business_account", entry: [{ id: "2", changes: [change([], { statuses })] }],
+    }));
+    assert.equal(result.statusCode, 200);
+    return { state: "accepted", wamid: "wamid.fast" };
+  } });
+  assert.equal(db.prepare("SELECT delivery FROM wa_outbox WHERE id=?").get(id)?.delivery, "read");
+});
+
+test("inconsistent stored ownership or an intent expiring during upload prevents delivery", async t => {
+  const { db, graph, dispatch, sent, uploads, makePreview, deliver } = await setup(t);
+  await workOnce(db, pilot, async () => makePreview(1));
+  await dispatchOne(db, pilot, { ...graph, upload: async () => {
+    db.prepare("UPDATE wa_outbox SET created_ms=? WHERE state='sending'").run(Date.now() - day);
+    return "123";
+  } });
+  assert.equal(sent.length, 0);
+  assert.equal(db.prepare("SELECT state FROM wa_outbox WHERE revision=1").get()?.state, "suppressed");
+  await deliver(message("another", "NEW green", 6));
+  await workOnce(db, pilot, async () => ({ ...makePreview(2), number: 11 }));
+  db.exec(`UPDATE runs SET data = json_set(data, '$.requesterId', 'wrong') WHERE pr_number = 11`);
+  await dispatch();
+  assert.equal(uploads.length, 0);
+  assert.equal(sent.length, 0);
+  assert.equal(db.prepare("SELECT state FROM wa_outbox WHERE state='sending'").get(), undefined);
+});
+
 test("expired preview sends only a verified static template, which cannot approve or edit", async t => {
   const { db, deliver, makePreview, dispatch, sent } = await setup(t);
   await workOnce(db, pilot, async () => makePreview(1));
@@ -89,6 +124,11 @@ test("expired preview sends only a verified static template, which cannot approv
   assert.equal(calls.length, 2);
   assert.match(calls[0], /\/2\/message_templates\?name=preview_notice/);
   assert.equal(db.prepare("SELECT mode FROM wa_outbox WHERE state='accepted'").get()?.mode, "template");
+  const report = pilotStatus(db, "ep").messagesCreatedLast24h;
+  assert.equal(report.acceptedTemplates, 1);
+  assert.equal(report.confirmedTemplates, 0);
+  db.exec("UPDATE wa_outbox SET delivery='delivered' WHERE mode='template'");
+  assert.equal(pilotStatus(db, "ep").messagesCreatedLast24h.confirmedTemplates, 1);
   await deliver(reply("approval", "approve", 9), reply("edit", "darker", 9), reply("again", "RESEND", 9));
   assert.equal(db.prepare("SELECT count(*) n FROM wa_actions").get()?.n, 0);
   assert.equal(db.prepare("SELECT count(*) n FROM jobs").get()?.n, 1);

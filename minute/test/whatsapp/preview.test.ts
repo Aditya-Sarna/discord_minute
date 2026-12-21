@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import Fastify from "fastify";
+import { installDeps } from "../../src/preview.js";
 import { whatsappAdapter } from "../../src/whatsapp/adapter.js";
 import { revokeRequester } from "../../src/whatsapp/identity.js";
 import { registerWhatsAppWebhook } from "../../src/whatsapp/webhook.js";
@@ -10,6 +11,21 @@ import { cloudApi, dispatchOne } from "../../src/whatsapp/transport.js";
 import { recoverPreviewJobs, workOnce } from "../../src/whatsapp/worker.js";
 import { config, message, scope, sender } from "./fixture.js";
 import { pilot, reply, setup } from "./preview-fixture.js";
+
+test("preview installation runs the platform npm launcher with the supplied environment", async t => {
+  const { root } = await setup(t);
+  const windows = process.platform === "win32";
+  writeFileSync(join(root, "package.json"), '{"private":true}');
+  writeFileSync(join(root, windows ? "npm.cmd" : "npm"), windows
+    ? "@echo %INSTALL_MARKER% %* > installed.txt\r\n"
+    : '#!/bin/sh\necho "$INSTALL_MARKER $*" > installed.txt\n', { mode: 0o755 });
+  const playground = { ...pilot.playground, preview: { ...pilot.playground.preview, install: true, cwd: "" } };
+  await installDeps(root, playground, undefined, {
+    PATH: root, PATHEXT: ".CMD", SystemRoot: process.env.SystemRoot, INSTALL_MARKER: "local",
+  });
+  assert.equal(readFileSync(join(root, "installed.txt"), "utf8").trim(),
+    "local install --no-audit --no-fund --legacy-peer-deps");
+});
 
 test("signed NEW, desktop, mobile, revision, stale quote and undo keep proofs separate", async t => {
   const { db, deliver, makePreview, sent, uploads, dispatch } = await setup(t);
@@ -73,6 +89,18 @@ test("Fastify starts delivery with credentials and drains the worker before clos
   }
   assert.deepEqual(calls, ["https://graph.facebook.com/v25.0/3/media", "https://graph.facebook.com/v25.0/3/messages"]);
   assert.equal(db.prepare("SELECT state FROM wa_outbox WHERE wamid='wamid.delivered'").get()?.state, "accepted");
+});
+
+test("an unreadable interrupted run is held without blocking recovery for another request", async t => {
+  const { db, deliver, runId } = await setup(t);
+  await deliver(message("other", "NEW another edit", 5));
+  db.prepare("UPDATE runs SET data = '{' WHERE id = ?").run(runId);
+  db.exec("UPDATE jobs SET status = 'running'");
+  recoverPreviewJobs(db);
+  assert.equal(db.prepare("SELECT error FROM jobs WHERE run_id = ?").get(runId)?.error, "invalid_run");
+  assert.equal(db.prepare("SELECT error FROM jobs WHERE run_id <> ?").get(runId)?.error, "interrupted");
+  assert.equal(db.prepare("SELECT 1 FROM jobs WHERE status = 'running'").get(), undefined);
+  assert.equal(db.prepare("SELECT result FROM wa_audit WHERE reason_code = 'invalid_run'").get()?.result, "held");
 });
 
 test("failed edits preserve the last reviewable revision and permit retry", async t => {

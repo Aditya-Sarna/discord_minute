@@ -10,7 +10,7 @@ import { routeReply } from "./routing.js";
 import { deliveryStatus } from "./outbox.js";
 import { recordGithubCallback } from "./outcomes.js";
 import { confirmMedia, queueMedia } from "./media.js";
-import { audit, endpointId, identityKeys, redeemInvitation, senderTag, type Destination, type IdentityKeys } from "./identity.js";
+import { audit, endpointId, identityKeys, receiptHorizonMs, redeemInvitation, senderTag, type Destination, type IdentityKeys } from "./identity.js";
 
 const route = "/webhooks/whatsapp";
 const maxBodyBytes = 3 * 1024 * 1024;
@@ -89,7 +89,7 @@ function handleMessage(db: DatabaseSync, settings: Settings, message: Message, c
     }
 
     const sender = { ...destination, bsuid };
-    const validTime = providerMs > 0 && providerMs <= now;
+    const validTime = providerMs > 0 && providerMs <= now && now - providerMs < receiptHorizonMs;
     const link = body?.match(/^link\s+(\S+)$/i);
     let binding: string | undefined;
     if (link && validTime && !message.context) {
@@ -185,7 +185,7 @@ function validSignature(raw: Buffer, header: string | string[] | undefined, secr
   return timingSafeEqual(expected, Buffer.from(header.slice(7), "hex"));
 }
 
-export function registerWhatsAppWebhook(app: FastifyInstance, db: DatabaseSync, env = process.env) {
+export function webhookSettings(env: NodeJS.ProcessEnv) {
   const secret = env.WHATSAPP_APP_SECRET?.trim();
   const verifyToken = env.WHATSAPP_WEBHOOK_VERIFY_TOKEN?.trim();
   const githubSecret = env.WHATSAPP_GITHUB_WEBHOOK_SECRET?.trim();
@@ -205,8 +205,19 @@ export function registerWhatsAppWebhook(app: FastifyInstance, db: DatabaseSync, 
     const matches = loadConfig().playgrounds.filter(p => p.id === playgroundId);
     if (matches.length === 1 && matches[0].allow.paths.some(path => path.trim())) {
       settings.playground = { playgroundId, repoId };
-      registerPilot(app, db, { destination, keys: settings.keys, playground: matches[0], repoId }, env);
+      return { settings, secret, verifyToken, githubSecret, playground: matches[0] };
     }
+  }
+  return { settings, secret, verifyToken, githubSecret, playground: undefined };
+}
+
+export function registerWhatsAppWebhook(app: FastifyInstance, db: DatabaseSync, env = process.env) {
+  const configured = webhookSettings(env);
+  if (!configured) return;
+  const { settings, secret, verifyToken, githubSecret, playground } = configured;
+  const { destination, keys } = settings;
+  if (playground && settings.playground) {
+    registerPilot(app, db, { destination, keys, playground, repoId: settings.playground.repoId }, env);
   }
 
   app.register(async receiver => {
