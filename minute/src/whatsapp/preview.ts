@@ -1,0 +1,101 @@
+import { randomUUID } from "node:crypto";
+import { simpleGit } from "simple-git";
+import { applySmallestChange } from "../agent.js";
+import { classifyRequest } from "../classify.js";
+import { ensureWorkspace, pruneWorkspace, pushBranch } from "../git.js";
+import { LIMITS } from "../limits.js";
+import { isAllowedPath } from "../paths.js";
+import { captureAfter } from "../preview.js";
+import { parseUndo, type LastVisualOp } from "../simple-edit.js";
+import type { Proof, Run } from "../types.js";
+import type { Pilot } from "./access.js";
+import { proofKey } from "./proof.js";
+import { checkRepository } from "./repository.js";
+
+export type PreviewInput = {
+  pilot: Pilot; run: Run; text: string; previousSha?: string; guard: () => void;
+};
+export type Preview = {
+  proof: Proof; key: string; sha: string; number: number; url: string; lastOp?: Run["lastVisualOp"];
+};
+
+export async function buildPreview({ pilot, run, text, previousSha, guard }: PreviewInput): Promise<Preview | undefined> {
+  const { playground, repoId } = pilot;
+  const { owner, repo, defaultBranch } = playground.github;
+  if (run.branch !== run.id || !/^minute-[a-f0-9-]{36}$/.test(run.id) || run.branch === defaultBranch ||
+      Boolean(run.prNumber) !== Boolean(previousSha)) throw new Error("Invalid WhatsApp branch");
+  const undo = previousSha && parseUndo(text);
+  const gate = undo ? { ok: true as const, route: playground.preview.defaultRoute } :
+    await classifyRequest(previousSha ? `Prior change: ${run.lastSummary}\nRequested revision: ${text}` : text, playground);
+  if (!gate.ok) return;
+  guard();
+  const github = await checkRepository(owner, repo, repoId);
+  async function checkHead() {
+    if (!run.prNumber) return;
+    const { data } = await github.pulls.get({ owner, repo, pull_number: run.prNumber });
+    if (data.state !== "open" || data.head.ref !== run.branch || data.head.sha !== previousSha ||
+        String(data.head.repo?.id) !== repoId || data.base.ref !== defaultBranch) {
+      throw new Error("WhatsApp preview head changed");
+    }
+  }
+  await checkHead();
+  const directory = "wa-" + randomUUID();
+  try {
+    guard();
+    const root = await ensureWorkspace({ runId: directory, playground, branch: run.branch, createBranch: !previousSha });
+    const git = simpleGit(root);
+    if (previousSha && (await git.revparse(["HEAD"])).trim() !== previousSha) throw new Error("Stale checkout");
+    guard();
+    let result: Awaited<ReturnType<typeof applySmallestChange>>;
+    if (undo) {
+      await git.raw(["revert", "--no-commit", "HEAD"]);
+      result = { files: (await git.status()).files.map(file => file.path), summary: "Undid the last edit" };
+    } else {
+      result = await applySmallestChange({
+        root, playground, request: text, prior: previousSha ? run.request : undefined,
+        lastOp: run.lastVisualOp as LastVisualOp | undefined,
+      });
+    }
+    const files = (await git.status()).files.map(file => file.path);
+    if (!files.length || files.length > LIMITS.maxEditFiles || files.some(path =>
+        !isAllowedPath(path, playground.allow.paths) || !result.files.includes(path) || path.startsWith(".minute/"))) {
+      throw new Error("Invalid edit scope");
+    }
+    const routes = playground.allow.routes;
+    const route = [result.routeHint, gate.route, playground.preview.defaultRoute, "/"].find(path =>
+      path && /^\/(?![\/\\])/.test(path) && (routes.length ? routes.includes(path) : path === (playground.preview.defaultRoute || "/")));
+    if (!route) throw new Error("Invalid preview route");
+
+    // Commit only the edit, before install or capture creates any files.
+    await git.add(["--", ...files]);
+    await git.commit(undo ? "minute: revert previous preview" : "minute: update playground preview");
+    const sha = (await git.revparse(["HEAD"])).trim();
+    guard();
+    const capture = await captureAfter({ runId: directory, playground, workspaceDir: root, route });
+    if (!capture.path || !capture.phonePath || (await git.revparse(["HEAD"])).trim() !== sha ||
+        (await git.diff(["HEAD", "--", ...files])).length) throw new Error("Incomplete preview");
+    const key = proofKey(directory);
+    guard();
+    await checkHead();
+    guard();
+    await pushBranch(root, run.branch);
+    guard();
+    let number = run.prNumber;
+    let url = run.prUrl;
+    if (!number) {
+      const { data } = await github.pulls.create({
+        owner, repo, head: run.branch, base: defaultBranch, draft: true,
+        title: "Minute playground change", body: "Visual sign-off applies only to the commit named in a Minute review. Engineering owns the merge.",
+      });
+      number = data.number;
+      url = data.html_url;
+    }
+    if (!url) throw new Error("Missing preview PR");
+    return {
+      key, sha, number, url, lastOp: result.lastOp,
+      proof: { caption: result.summary, route, filesChanged: files },
+    };
+  } finally {
+    await pruneWorkspace(directory).catch(() => {});
+  }
+}
