@@ -67,6 +67,33 @@ test("signed status resolves an ambiguous send once and late events cannot regre
   assert.equal(db.prepare("SELECT last_user_ms FROM wa_contacts").get()?.last_user_ms, (time + 3) * 1000);
 });
 
+for (const first of ["failed", "read"]) {
+  test(`a quote uses reconciled delivery when ${first} arrives first`, async t => {
+    const { db, deliver, dispatch, makePreview, receipt } = await setup(t);
+    await workOnce(db, pilot, async () => makePreview(1));
+    await dispatch();
+    await receipt(1, first);
+    if (first === "failed") {
+      await deliver(reply("unseen", "darker"));
+      assert.equal(db.prepare("SELECT decision FROM wa_events WHERE wamid='wamid.unseen'").get()?.decision, "unknown_quote");
+    }
+    await receipt(1, first === "failed" ? "read" : "failed");
+    await deliver(reply("seen", "darker"));
+    assert.equal(db.prepare("SELECT decision FROM wa_events WHERE wamid='wamid.seen'").get()?.decision, "queued");
+  });
+}
+
+test("a callback resolving a timeout uses stronger receipts that already arrived", async t => {
+  const { db, runId, grantId, graph, receipt } = await setup(t);
+  const id = queueContent(db, pilot.keys.encryption, { runId, grantId, effectKey: "text/late" }, { text: "hello" });
+  await dispatchOne(db, pilot, { ...graph, send: async () => ({ state: "unknown" }) });
+  const callback = db.prepare("SELECT callback_id FROM wa_outbox WHERE id=?").get(id)?.callback_id;
+  assert.ok(typeof callback === "string");
+  await receipt(1, "read");
+  await receipt(1, "failed", callback);
+  assert.equal(db.prepare("SELECT delivery FROM wa_outbox WHERE id=?").get(id)?.delivery, "read");
+});
+
 test("delivery evidence arriving before HTTP success is reconciled by scoped message ID", async t => {
   const { db, post, runId, grantId, graph } = await setup(t);
   const id = queueContent(db, pilot.keys.encryption, { runId, grantId, effectKey: "text/early" }, { text: "hello" });
