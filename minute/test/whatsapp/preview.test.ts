@@ -27,6 +27,23 @@ test("preview installation runs the platform npm launcher with the supplied envi
     "local install --no-audit --no-fund --legacy-peer-deps");
 });
 
+test("repeating START preserves a queued build, but opting out and back in cancels it", async t => {
+  const { db, deliver, makePreview, dispatch, sent } = await setup(t);
+  let builds = 0;
+  const build = async () => makePreview(++builds);
+  await deliver(message("again", "START", 4));
+  await workOnce(db, pilot, build);
+  await dispatch();
+  assert.equal(builds, 1);
+  assert.equal(sent.length, 1);
+  await deliver(message("other", "NEW blue", 5), message("stop", "STOP", 6), message("resume", "START", 7));
+  await workOnce(db, pilot, build);
+  await dispatch();
+  assert.equal(builds, 1);
+  assert.equal(sent.length, 1);
+  assert.equal(db.prepare("SELECT error FROM jobs WHERE status='failed'").get()?.error, "inactive");
+});
+
 test("signed NEW, desktop, mobile, revision, stale quote and undo keep proofs separate", async t => {
   const { db, deliver, makePreview, sent, uploads, dispatch } = await setup(t);
   await workOnce(db, pilot, async () => makePreview(1));
