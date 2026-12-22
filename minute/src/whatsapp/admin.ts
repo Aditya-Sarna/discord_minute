@@ -9,7 +9,7 @@ import {
   revokeRequester, unlinkSender,
 } from "./identity.js";
 import { immediate } from "./schema.js";
-import { finishStopReview, operatorStop } from "./consent.js";
+import { finishReview, operatorStop } from "./consent.js";
 
 async function main() {
   const operator = userInfo().username;
@@ -40,11 +40,13 @@ async function main() {
         console.log(operatorStop(db, currentEndpoint, argument, operator));
         return;
       case "holds":
-        console.table(db.prepare("SELECT id, received_ms FROM wa_events WHERE endpoint_id = ? AND decision = 'stop_review'")
+        console.table(db.prepare(`SELECT e.id, e.received_ms, e.decision, h.binding_id FROM wa_events e
+          LEFT JOIN wa_identity_reviews h ON h.event_id = e.id
+          WHERE e.endpoint_id = ? AND e.decision IN ('stop_review', 'identity_review')`)
           .all(currentEndpoint));
         return;
       case "reviewed":
-        finishStopReview(db, currentEndpoint, argument, operator);
+        finishReview(db, currentEndpoint, argument, operator);
         console.log("Review completed");
         return;
     }

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { immediate } from "./schema.js";
+import { noIdentityHold } from "./identity.js";
 
 type OutboxMessage = {
   grantId: string;
@@ -59,6 +60,7 @@ export function claimMessage(db: DatabaseSync, id: string, eligible: (message: P
       WHERE o.id = ? AND o.state = 'pending' AND o.due_ms <= ?
         AND e.id = b.endpoint_id AND e.disabled_ms IS NULL AND m.disabled_ms IS NULL
         AND b.revoked_ms IS NULL AND g.revoked_ms IS NULL AND c.consent = 'allowed'
+        AND ${noIdentityHold}
         AND NOT EXISTS (SELECT 1 FROM wa_events WHERE endpoint_id = e.id AND decision = 'stop_review')
         AND c.recipient_enc IS NOT NULL AND o.payload_ref IS NOT NULL
         AND (o.revision IS NULL OR o.revision = r.revision)

@@ -109,13 +109,25 @@ export function operatorStop(db: DatabaseSync, endpoint: string, binding: string
   });
 }
 
-export function finishStopReview(db: DatabaseSync, endpoint: string, eventId: string, operator: string, now = Date.now()) {
+export function finishReview(db: DatabaseSync, endpoint: string, eventId: string, operator: string, now = Date.now()) {
   return immediate(db, () => {
+    const hold = db.prepare(`
+      SELECT h.binding_id, b.revoked_ms FROM wa_identity_reviews h JOIN wa_events e ON e.id = h.event_id
+      LEFT JOIN wa_bindings b ON b.id = h.binding_id
+      WHERE e.endpoint_id = ? AND e.id = ? AND e.decision = 'identity_review'
+    `).get(endpoint, eventId);
+    if (hold) {
+      if (hold.binding_id && hold.revoked_ms === null) throw new Error("Unlink the affected binding before review");
+      db.prepare("DELETE FROM wa_identity_reviews WHERE event_id = ?").run(eventId);
+      db.prepare("UPDATE wa_events SET decision = 'identity_reviewed' WHERE id = ?").run(eventId);
+      audit(db, now, operator, "review", eventId, "resolved", "identity_reviewed");
+      return;
+    }
     const updated = db.prepare(`
       UPDATE wa_events SET decision = 'stop_reviewed'
       WHERE id = ? AND endpoint_id = ? AND decision = 'stop_review'
     `).run(eventId, endpoint);
-    if (!updated.changes) throw new Error("No pending stop review for this endpoint");
+    if (!updated.changes) throw new Error("No pending review for this endpoint");
     audit(db, now, operator, "review", eventId, "resolved", "stop_reviewed");
   });
 }
