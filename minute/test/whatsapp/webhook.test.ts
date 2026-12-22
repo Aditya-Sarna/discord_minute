@@ -3,9 +3,9 @@ import { test } from "node:test";
 import Fastify from "fastify";
 import { closeDb, openDb } from "../../src/db.js";
 import { change, config, fixture, message, path, payload, scope, sender, signature, time } from "./fixture.js";
-import { finishStopReview, operatorStop } from "../../src/whatsapp/consent.js";
-import { revokeRequester } from "../../src/whatsapp/identity.js";
-import { claimMessage, queueMessage } from "../../src/whatsapp/outbox.js";
+import { finishReview, operatorStop } from "../../src/whatsapp/consent.js";
+import { grantRequester, issueInvitation, revokeRequester, unlinkSender } from "../../src/whatsapp/identity.js";
+import { claimMessage, queueMessage, recordSendResult } from "../../src/whatsapp/outbox.js";
 import { migrateWhatsApp } from "../../src/whatsapp/schema.js";
 import { registerWhatsAppWebhook } from "../../src/whatsapp/webhook.js";
 
@@ -200,6 +200,113 @@ test("repeating START keeps the current consent period and STOP wins timestamp t
   assert.equal(db.prepare("SELECT decision FROM wa_events WHERE wamid='wamid.post-stop'").get()?.decision, "queued");
 });
 
+test("a duplicate status can link an unknown send once without losing stronger evidence", async t => {
+  const { db, deliver, enroll, post } = fixture(t);
+  const { grantId } = await enroll();
+  await deliver(message("start", "START", 2));
+  const id = queueMessage(db, { grantId, effectKey: "select/1", dueMs: 0, payloadRef: "private" });
+  const claim = claimMessage(db, id, () => true)!;
+  assert.ok(recordSendResult(db, id, claim.attempts, { state: "unknown" }));
+  const row = () => db.prepare("SELECT * FROM wa_outbox WHERE id = ?").get(id)!;
+  const status = async (value: string, callback?: string) => {
+    const batch = payload();
+    batch.entry[0].changes = [change([], { statuses: [{
+      id: "wamid.ack", timestamp: String(time + 5), status: value, biz_opaque_callback_data: callback,
+    }] })];
+    assert.equal((await post(JSON.stringify(batch))).statusCode, 200);
+  };
+  await status("delivered");
+  await status("read");
+  await status("delivered", "00000000-0000-4000-8000-000000000001");
+  assert.equal(row().state, "unknown");
+  await status("delivered", claim.callbackId);
+  assert.equal(row().state, "accepted");
+  assert.equal(row().delivery, "read");
+  assert.equal(row().payload_ref, null);
+  const settled = row();
+  await status("delivered", claim.callbackId);
+  assert.deepEqual(row(), settled);
+  assert.equal(db.prepare("SELECT count(*) n FROM wa_events WHERE wamid = 'wamid.ack'").get()?.n, 2);
+  assert.equal(db.prepare("SELECT last_user_ms FROM wa_contacts").get()?.last_user_ms, (time + 2) * 1000);
+});
+
+test("a late STOP separates opt-ins without overriding a newer START or cancelling later work twice", async t => {
+  const { db, deliver, enroll } = fixture(t);
+  const { grantId } = await enroll();
+  const pending = (key: string) => queueMessage(db, {
+    grantId, effectKey: "select/" + key, dueMs: 0, payloadRef: "private",
+  });
+  const decision = (id: string) => db.prepare("SELECT decision FROM wa_events WHERE wamid = ?")
+    .get("wamid." + id)?.decision;
+  await deliver(message("initial", "START", 2));
+  const old = pending("old");
+  const stop = message("late-stop", "STOP", 4);
+  await deliver(message("resume", "START", 6), message("repeat", "START", 9), stop,
+    message("before", "NEW old", 3), message("during", "NEW red", 5), message("after", "NEW blue", 7));
+  assert.equal(decision("before"), "denied");
+  assert.equal(decision("during"), "denied");
+  assert.equal(decision("after"), "queued");
+  assert.equal(db.prepare("SELECT consent_ms FROM wa_contacts").get()?.consent_ms, (time + 9) * 1000);
+  assert.equal(db.prepare("SELECT state FROM wa_outbox WHERE id = ?").get(old)?.state, "suppressed");
+  const fresh = pending("fresh");
+  await deliver(stop, message("older", "STOP", 3), message("same-time", "STOP", 4));
+  assert.ok(claimMessage(db, fresh, () => true));
+  assert.equal(db.prepare("SELECT count(*) n FROM wa_consent_events WHERE decision = 'stopped'").get()?.n, 1);
+});
+
+test("a signed identity change suspends the original binding until it is unlinked and reviewed", async t => {
+  const { db, deliver, enroll } = fixture(t);
+  const { grantId, binding } = await enroll();
+  await deliver(message("start", "START", 2));
+  const pending = queueMessage(db, { grantId, effectKey: "select/1", dueMs: 0, payloadRef: "private" });
+  const notice = { ...message("changed", "", 3), type: "system",
+    system: { type: "customer_changed_number", body: "private provider detail" } };
+  await deliver(notice, notice, message("held", "NEW blue", 4));
+  const event = db.prepare("SELECT id, decision FROM wa_events WHERE wamid = 'wamid.changed'").get()!;
+  assert.equal(event.decision, "identity_review");
+  assert.equal(db.prepare("SELECT count(*) n FROM wa_identity_reviews").get()?.n, 1);
+  assert.equal(db.prepare("SELECT binding_id FROM wa_identity_reviews").get()?.binding_id, binding);
+  assert.equal(db.prepare("SELECT id FROM jobs").get(), undefined);
+  assert.equal(claimMessage(db, pending, () => true), undefined);
+  assert.throws(() => finishReview(db, "ep", String(event.id), "operator"), /unlink/i);
+  assert.throws(() => finishReview(db, "wrong", String(event.id), "operator"));
+  // An identified change must not pause unrelated requesters on the same endpoint.
+  t.mock.timers.enable({ apis: ["Date"], now: (time + 6) * 1000 });
+  const second = issueInvitation(db, "ep", "directory/second", "operator");
+  await deliver(message("second-link", "LINK " + second.token, 6, "US.456"));
+  t.mock.timers.reset();
+  const other = db.prepare("SELECT id FROM wa_bindings WHERE member_id = ?").get(second.memberId);
+  grantRequester(db, scope, String(other?.id), "operator", (time + 7) * 1000);
+  await deliver(message("second-start", "START", 8, "US.456"), message("other", "NEW red", 9, "US.456"));
+  assert.equal(db.prepare("SELECT decision FROM wa_events WHERE wamid = 'wamid.other'").get()?.decision, "queued");
+  await deliver(message("stop", "STOP", 5));
+  assert.equal(db.prepare("SELECT consent FROM wa_contacts c JOIN wa_bindings b ON b.contact_id = c.id WHERE b.id = ?")
+    .get(binding)?.consent, "stopped");
+  assert.ok(unlinkSender(db, "ep", binding, "operator"));
+  finishReview(db, "ep", String(event.id), "operator");
+  await deliver(notice);
+  assert.equal(db.prepare("SELECT event_id FROM wa_identity_reviews").get(), undefined);
+  assert.equal(claimMessage(db, pending, () => true), undefined);
+  assert.doesNotMatch(JSON.stringify(db.prepare("SELECT * FROM wa_audit").all()), /private provider detail/);
+});
+
+test("only recognized system events hold an unresolved endpoint and they never extend the window", async t => {
+  const { db, deliver, enroll } = fixture(t);
+  await enroll();
+  await deliver(message("start", "START", 2));
+  const notice = { ...message("unknown", "", 3, ""), type: "system" };
+  await deliver({ ...notice, system: { type: "other" } });
+  assert.equal(db.prepare("SELECT id FROM wa_events WHERE decision = 'identity_review'").get(), undefined);
+  await deliver({ ...notice, id: "wamid.identity", system: { type: "customer_identity_changed" } });
+  assert.equal(db.prepare("SELECT last_user_ms FROM wa_contacts").get()?.last_user_ms, (time + 2) * 1000);
+  await deliver(message("blocked", "NEW green", 4));
+  assert.equal(db.prepare("SELECT id FROM jobs").get(), undefined);
+  const id = db.prepare("SELECT id FROM wa_events WHERE decision = 'identity_review'").get()!.id;
+  finishReview(db, "ep", String(id), "operator");
+  await deliver(message("after", "NEW green", 5));
+  assert.equal(db.prepare("SELECT count(*) n FROM jobs").get()?.n, 1);
+});
+
 test("unresolved opt-out holds dispatch, and a revoked sender can still opt out", async t => {
   const { db, deliver, enroll } = fixture(t);
   const { grantId } = await enroll();
@@ -209,7 +316,7 @@ test("unresolved opt-out holds dispatch, and a revoked sender can still opt out"
   assert.equal(claimMessage(db, id, () => true), undefined);
   const hold = db.prepare("SELECT id FROM wa_events WHERE decision = 'stop_review'").get();
   assert.ok(hold);
-  finishStopReview(db, "ep", String(hold.id), "operator");
+  finishReview(db, "ep", String(hold.id), "operator");
   assert.ok(claimMessage(db, id, () => true));
   revokeRequester(db, scope, grantId, "operator");
   await deliver(message("revoked", "Unsubscribe", 5));

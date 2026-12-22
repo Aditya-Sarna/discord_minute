@@ -20,6 +20,7 @@ export function acceptReceipt(
   db: DatabaseSync, event: Receipt,
   apply: (receipt: { id: string; endpointId: string }) => { decision: string; jobId?: string },
   now = Date.now(),
+  reconcileDuplicateStatus?: (endpoint: string) => void,
 ): "recorded" | "duplicate" | "ignored" {
   if (!/^wamid\.[!-~]{1,506}$/.test(event.wamid) || !Number.isSafeInteger(event.providerMs) || event.providerMs < 0) {
     return "ignored";
@@ -33,7 +34,12 @@ export function acceptReceipt(
       VALUES (?, ?, ?, ?, ?, ?, 'pending')
       ON CONFLICT(endpoint_id, kind, wamid) DO NOTHING
     `).run(id, endpoint, event.kind, event.wamid, event.providerMs, now);
-    if (!inserted.changes) return "duplicate";
+    if (!inserted.changes) {
+      // A retry may carry the missing correlation ID. Never replay commands,
+      // create a second receipt or leave reconciliation outside this transaction.
+      if (event.kind !== "inbound") reconcileDuplicateStatus?.(endpoint);
+      return "duplicate";
+    }
     const { decision, jobId } = apply({ id, endpointId: endpoint });
     db.prepare("UPDATE wa_events SET decision = ?, job_id = ? WHERE id = ?")
       .run(decision, jobId ?? null, id);

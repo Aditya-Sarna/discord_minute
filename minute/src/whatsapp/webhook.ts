@@ -9,7 +9,7 @@ import { acceptReceipt, startRequest } from "./events.js";
 import { routeReply } from "./routing.js";
 import { deliveryStatus } from "./outbox.js";
 import { recordGithubCallback } from "./outcomes.js";
-import { audit, endpointId, identityKeys, receiptHorizonMs, redeemInvitation, senderTag, type Destination, type IdentityKeys } from "./identity.js";
+import { audit, endpointId, holdIdentityChange, identityKeys, receiptHorizonMs, redeemInvitation, senderTag, type Destination, type IdentityKeys } from "./identity.js";
 
 const route = "/webhooks/whatsapp";
 const maxBodyBytes = 3 * 1024 * 1024;
@@ -35,6 +35,7 @@ const changeSchema = z.object({
 const messageSchema = z.object({
   id: z.string(), timestamp: z.string(), type: z.string(),
   from_user_id: z.string().nullish(),
+  system: z.object({ type: z.string() }).optional().catch(undefined),
   group_id: z.unknown(), context: z.unknown(),
   text: z.object({ body: z.string() }).optional(),
   button: z.object({ payload: z.string() }).optional(),
@@ -45,6 +46,8 @@ const messageSchema = z.object({
   }).optional(),
 });
 type Message = z.infer<typeof messageSchema>;
+const identityChanges = new Set(["customer_changed_number", "user_changed_number",
+  "customer_identity_changed", "user_changed_user_id"]);
 const statusSchema = z.object({
   id: z.string(), timestamp: z.string(), status: z.enum(["sent", "delivered", "read", "failed"]),
   biz_opaque_callback_data: z.string().uuid().optional().catch(undefined),
@@ -74,6 +77,9 @@ function handleMessage(db: DatabaseSync, settings: Settings, message: Message, c
     const decision = preferenceFor(body ?? button ?? "");
     const bsuid = directSender(message, contacts);
     const tag = bsuid && senderTag(endpoint, bsuid, keys.lookup);
+    if (message.type === "system" && message.group_id == null && identityChanges.has(message.system?.type ?? "")) {
+      return { decision: holdIdentityChange(db, endpoint, receipt.id, tag || undefined, providerMs, now) };
+    }
     if (!bsuid || !tag) {
       if (decision === "stopped" && message.group_id == null) {
         audit(db, now, null, "consent", receipt.id, "held", "unresolved_sender");
@@ -154,15 +160,16 @@ function receive(db: DatabaseSync, settings: Settings, entries: unknown[]) {
       for (const rawStatus of value.statuses ?? []) {
         const parsed = statusSchema.safeParse(rawStatus);
         if (!parsed.success) continue;
-        const { id, timestamp, status } = parsed.data;
+        const { id, timestamp, status, biz_opaque_callback_data: callback } = parsed.data;
         const providerMs = milliseconds(timestamp);
         if (!providerMs) continue;
+        const reconcile = (endpoint: string) => deliveryStatus(db, endpoint, id, status, callback, now);
         acceptReceipt(db, {
           ...destination, kind: `status:${status}`, wamid: id, providerMs,
         }, receipt => {
-          deliveryStatus(db, receipt.endpointId, id, status, parsed.data.biz_opaque_callback_data, now);
+          reconcile(receipt.endpointId);
           return { decision: "delivery_status" };
-        }, now);
+        }, now, callback ? reconcile : undefined);
       }
     }
   }
