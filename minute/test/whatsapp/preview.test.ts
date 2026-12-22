@@ -44,6 +44,21 @@ test("repeating START preserves a queued build, but opting out and back in cance
   assert.equal(db.prepare("SELECT error FROM jobs WHERE status='failed'").get()?.error, "inactive");
 });
 
+test("a delayed STOP blocks a queued build even when the newer START arrived first", async t => {
+  const { db, deliver, dispatch, sent, makePreview } = await setup(t);
+  await deliver(message("resume", "START", 6), message("late-stop", "STOP", 5));
+  let builds = 0;
+  await workOnce(db, pilot, async () => makePreview(++builds));
+  await dispatch();
+  assert.equal(builds, 0);
+  assert.equal(sent.length, 0);
+  await deliver(message("fresh", "NEW green", 7));
+  await workOnce(db, pilot, async () => makePreview(++builds));
+  await dispatch();
+  assert.equal(builds, 1);
+  assert.equal(sent.length, 1);
+});
+
 test("signed NEW, desktop, mobile, revision, stale quote and undo keep proofs separate", async t => {
   const { db, deliver, makePreview, sent, uploads, dispatch } = await setup(t);
   await workOnce(db, pilot, async () => makePreview(1));
