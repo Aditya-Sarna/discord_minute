@@ -213,7 +213,17 @@ export function routeReply(db: DatabaseSync, input: Reply, now = Date.now()): Re
   if (!requester || requester.consent !== "allowed" || providerMs <= (requester.consentMs ?? 0) ||
       hasStopReview(db, scope.endpointId)) return { decision: "denied" };
   const { grantId, memberId } = requester;
-  if (input.control) return applyControl(db, input, grantId, now);
+  if (input.control) {
+    const result = applyControl(db, input, grantId, now);
+    if (result.decision === "invalid_action" || result.decision === "stale_action") {
+      // A second tap on an already successful control is a replay, not a failure.
+      if (db.prepare(`SELECT 1 FROM wa_actions a JOIN wa_outbox o ON o.id = a.outbox_id
+        WHERE a.digest = ? AND a.used_event_id IS NOT NULL AND o.grant_id = ? AND o.wamid = ?`)
+        .get(actionDigest(input.control.id), grantId, input.quoted ?? "")) return result;
+      return unavailable(db, input, requester, result.decision);
+    }
+    return result;
+  }
   const text = clampRequest(input.text);
   const kind = feedbackKind(text);
   if (input.quoted !== undefined) {
