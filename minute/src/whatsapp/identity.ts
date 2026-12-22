@@ -7,6 +7,9 @@ export type Scope = { endpointId: string; playgroundId: string; repoId: string }
 export type VerifiedSender = Destination & { bsuid: string };
 export type IdentityKeys = { lookup: Buffer; encryption: Buffer };
 export const receiptHorizonMs = 30 * 86_400_000;
+/** Meta's clock can run ahead of this host. Accept a small difference and keep the original time for ordering. */
+export const clockSkewMs = 5 * 60_000;
+export const isFuture = (ms: number, now = Date.now()) => ms > now + clockSkewMs;
 
 export function identityKeys(env: NodeJS.ProcessEnv): IdentityKeys {
   const lookup = env.WHATSAPP_LOOKUP_KEY ?? "";
@@ -166,7 +169,7 @@ export function holdIdentityChange(db: DatabaseSync, endpoint: string, event: st
 export function resolveRequester(db: DatabaseSync, scope: Scope, sender: VerifiedSender, lookupKey: Buffer, providerMs: number, now = Date.now()) {
   const endpoint = endpointId(db, sender);
   const tag = endpoint && senderTag(endpoint, sender.bsuid, lookupKey);
-  if (endpoint !== scope.endpointId || !tag || !Number.isSafeInteger(providerMs) || providerMs > now ||
+  if (endpoint !== scope.endpointId || !tag || !Number.isSafeInteger(providerMs) || isFuture(providerMs, now) ||
       providerMs <= now - receiptHorizonMs) return undefined;
   return db.prepare(`
     SELECT g.id AS grantId, b.id AS bindingId, m.id AS memberId, c.id AS contactId,
