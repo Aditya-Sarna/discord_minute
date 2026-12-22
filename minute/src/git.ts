@@ -89,6 +89,7 @@ export async function ensureWorkspace(opts: {
   playground: Playground;
   branch: string;
   createBranch: boolean;
+  historyDepth?: number;
 }): Promise<string> {
   const dir = workspaceDir(opts.runId);
   if (existsSync(join(dir, ".git"))) {
@@ -132,8 +133,8 @@ export async function ensureWorkspace(opts: {
   }
 
   // A single-branch clone only tracks the default branch. Map the feature ref
-  // explicitly and keep its parent so a fresh workspace can revert one edit.
-  await repo.fetch(["origin", `refs/heads/${opts.branch}:refs/remotes/origin/${opts.branch}`, "--depth", "2"]);
+  // explicitly and keep the history needed for undo in a fresh workspace.
+  await repo.fetch(["origin", `refs/heads/${opts.branch}:refs/remotes/origin/${opts.branch}`, "--depth", String(opts.historyDepth ?? 2)]);
   await repo.checkout(["-B", opts.branch, `origin/${opts.branch}`]);
   return dir;
 }

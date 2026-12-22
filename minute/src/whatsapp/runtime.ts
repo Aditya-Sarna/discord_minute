@@ -30,7 +30,7 @@ export function registerPilot(app: FastifyInstance, db: DatabaseSync, pilot: Pil
     }, interval));
   }
   app.addHook("onReady", async () => {
-    recoverPreviewJobs(db);
+    recoverPreviewJobs(db, pilot.keys.encryption);
     poll("preview", () => workOnce(db, pilot));
     poll("delivery", () => dispatchOne(db, delivery, graph));
   });

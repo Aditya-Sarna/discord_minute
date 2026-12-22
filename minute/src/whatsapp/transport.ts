@@ -2,9 +2,9 @@ import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import { activeRecipient, type Pilot } from "./access.js";
 import { queueContent, type Controls } from "./adapter.js";
-import { hasStopReview } from "./consent.js";
+import { hasStopReview, onHold } from "./consent.js";
 import { day, inWindow, notificationFor, reserveNotice, retryAfter, type Template } from "./delivery.js";
-import { endpointId, unseal } from "./identity.js";
+import { endpointId, isFuture, noIdentityHold, unseal } from "./identity.js";
 import { ownedRun } from "./events.js";
 import { claimMessage, recordSendResult, type SendResult } from "./outbox.js";
 import { readProof } from "./proof.js";
@@ -103,10 +103,10 @@ export async function dispatchOne(db: DatabaseSync, pilot: Pilot, graph: Graph) 
   const row = db.prepare(`
     SELECT o.id, o.run_id, o.grant_id, o.revision, o.effect_key, p.encrypted, v.proof_key
     FROM wa_outbox o JOIN wa_payloads p ON p.outbox_id = o.id AND p.id = o.payload_ref
-    JOIN wa_grants g ON g.id = o.grant_id
+    JOIN wa_grants g ON g.id = o.grant_id JOIN wa_bindings b ON b.id = g.binding_id
     LEFT JOIN wa_revisions v ON v.run_id = o.run_id AND v.revision = o.revision
     WHERE o.endpoint_id = ? AND o.state = 'pending' AND o.due_ms <= ?
-      AND g.playground_id = ? AND g.repo_id = ?
+      AND g.playground_id = ? AND g.repo_id = ? AND ${noIdentityHold}
     ORDER BY o.due_ms, o.rowid LIMIT 1
   `).get(endpoint, Date.now(), pilot.playground.id, pilot.repoId);
   if (!row) return;
@@ -116,7 +116,7 @@ export async function dispatchOne(db: DatabaseSync, pilot: Pilot, graph: Graph) 
   const notice = notificationFor(pilot.templates, String(row.effect_key));
   const claim = claimMessage(db, id, message => {
     const now = Date.now();
-    if (now - message.created_ms >= day || !message.last_user_ms || message.last_user_ms > now) return false;
+    if (now - message.created_ms >= day || !message.last_user_ms || isFuture(message.last_user_ms, now)) return false;
     if (inWindow(message.last_user_ms, now)) return true;
     if (!notice || !runId || !reserveNotice(db, id, message.contact_id, runId, now)) return false;
     return "template";
@@ -131,7 +131,7 @@ export async function dispatchOne(db: DatabaseSync, pilot: Pilot, graph: Graph) 
   function recipient() {
     const access = activeRecipient(db, pilot, grantId);
     const last = access?.requester.lastUserMs;
-    if (!access || !last || last > Date.now() || inWindow(last) === Boolean(template)) return;
+    if (!access || !last || isFuture(last) || inWindow(last) === Boolean(template)) return;
     if (runId && !ownedRun(db, access.scope, access.requester, runId)) return;
     const valid = db.prepare(`
       SELECT 1 FROM wa_outbox o LEFT JOIN wa_runs r ON r.run_id = o.run_id AND o.grant_id = r.grant_id
@@ -170,12 +170,20 @@ export async function dispatchOne(db: DatabaseSync, pilot: Pilot, graph: Graph) 
     result = error instanceof Retryable ? { state: "retry", delayMs: error.delayMs } : { state: "failed" };
   }
   immediate(db, () => {
+    if ((result.state === "suppressed" || result.state === "retry") && onHold(db, endpoint, grantId)) {
+      // Nothing was sent. Return the intent to the queue without spending an attempt or a notice.
+      db.prepare(`UPDATE wa_outbox SET state = 'pending', attempts = attempts - 1, callback_id = NULL, updated_ms = ?
+        WHERE id = ? AND attempts = ? AND state = 'sending'`).run(Date.now(), id, claim.attempts);
+      db.prepare("DELETE FROM wa_notifications WHERE outbox_id = ?").run(id);
+      return;
+    }
     if (result.state === "retry") {
       const current = recipient();
       if (!current || current.consentMs !== to?.consentMs) result = { state: "suppressed" };
       else if (claim.attempts >= 3) result = { state: "failed" };
     }
-    const recover = preview && result.state === "failed" && row.revision && recipient();
+    const unsure = result.state === "unknown";
+    const recover = preview && (unsure || result.state === "failed") && row.revision && recipient();
     if (!recordSendResult(db, id, claim.attempts, result)) return;
     if (result.state !== "unknown" && result.state !== "accepted") {
       db.prepare("DELETE FROM wa_notifications WHERE outbox_id = ?").run(id);
@@ -183,7 +191,9 @@ export async function dispatchOne(db: DatabaseSync, pilot: Pilot, graph: Graph) 
     if (recover && runId) {
       queueContent(db, pilot.keys.encryption, {
         grantId, runId, revision: Number(row.revision), effectKey: "recovery/" + id,
-      }, { text: `I couldn’t send preview ${row.revision}. Reply to this message with RESEND to retry, or start a new request with NEW.` });
+      }, { text: unsure
+        ? `I’m not sure preview ${row.revision} reached you. If you can’t see it, reply to this message with RESEND.`
+        : `I couldn’t send preview ${row.revision}. Reply to this message with RESEND to retry, or start a new request with NEW.` });
     }
   });
 }
