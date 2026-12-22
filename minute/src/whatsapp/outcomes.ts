@@ -4,7 +4,7 @@ import { saveRun } from "../store.js";
 import type { Run } from "../types.js";
 import type { Pilot } from "./access.js";
 import { queueContent } from "./adapter.js";
-import { audit, endpointId, type Scope } from "./identity.js";
+import { audit, endpointId, noIdentityHold, type Scope } from "./identity.js";
 import { checkRepository } from "./repository.js";
 import { immediate } from "./schema.js";
 
@@ -62,6 +62,7 @@ function target(db: DatabaseSync, scope: Scope, runId?: string) {
       AND s.surface = 'whatsapp' AND s.status = 'handed_off' AND s.pr_number = r.pr_number
       AND s.thread_id = r.run_id AND s.playground_id = g.playground_id
       AND g.revoked_ms IS NULL AND b.revoked_ms IS NULL AND m.disabled_ms IS NULL AND e.disabled_ms IS NULL
+      AND ${noIdentityHold}
       AND r.active_job_id IS NULL AND r.closed_ms IS NULL
       AND ((? IS NULL AND r.check_after_ms <= ?) OR r.run_id = ?)
     ORDER BY r.check_after_ms, r.run_id LIMIT 1
@@ -89,6 +90,19 @@ async function githubOutcome(pilot: Pilot, item: Target): Promise<Outcome | unde
   if (changes.size) return "changes_requested";
 }
 
+function verifiedRun(item: Target, scope: Scope): Run | undefined {
+  let run: Run | null;
+  try {
+    run = JSON.parse(item.data);
+  } catch {
+    return;
+  }
+  if (run?.surface === "whatsapp" && run.kind === "tweak" && run.id === item.runId &&
+      run.branch === run.id && run.threadId === run.id && run.requesterId === item.member &&
+      run.channelId === item.contact && run.playgroundId === scope.playgroundId &&
+      run.status === "handed_off" && run.prNumber === item.number) return run;
+}
+
 export async function checkOutcome(db: DatabaseSync, pilot: Pilot, inspect = githubOutcome) {
   const endpoint = endpointId(db, pilot.destination);
   if (!endpoint) return;
@@ -99,17 +113,15 @@ export async function checkOutcome(db: DatabaseSync, pilot: Pilot, inspect = git
       .run(Date.now() + 120_000, pending.runId);
     return pending;
   });
-  if (!item) return;
+  if (!item || !verifiedRun(item, scope)) return;
   const outcome = await inspect(pilot, item);
   if (!outcome) return;
   immediate(db, () => {
     const live = target(db, scope, item.runId);
     if (!live || live.version !== item.version || live.grantId !== item.grantId ||
         live.sha !== item.sha || live.number !== item.number || live.revision !== item.revision) return;
-    const run = JSON.parse(live.data) as Run;
-    if (run.surface !== "whatsapp" || run.id !== live.runId || run.branch !== run.id || run.threadId !== run.id ||
-        run.requesterId !== live.member || run.channelId !== live.contact || run.playgroundId !== scope.playgroundId ||
-        run.status !== "handed_off" || run.prNumber !== live.number) return;
+    const run = verifiedRun(live, scope);
+    if (!run) return;
     const now = Date.now();
     db.prepare("INSERT INTO wa_outcomes(run_id, revision, outcome, recorded_ms) VALUES (?, ?, ?, ?)")
       .run(run.id, live.revision, outcome, now);

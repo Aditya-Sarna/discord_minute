@@ -163,6 +163,29 @@ test("polling handles changes requested after STOP without sending a notificatio
   assert.equal(db.prepare("SELECT state FROM wa_outbox WHERE effect_key LIKE 'outcome/%'").get()?.state, "suppressed");
 });
 
+test("outcome polling validates stored ownership before and after the GitHub lookup", async t => {
+  const { db } = await handedOff(t);
+  const original = String(db.prepare("SELECT data FROM runs").get()?.data);
+  const bad = JSON.stringify({ ...JSON.parse(original), requesterId: "different-member" });
+  let calls = 0;
+  for (const data of [bad, "{"]) {
+    db.prepare("UPDATE runs SET data=?").run(data);
+    db.exec("UPDATE wa_runs SET check_after_ms=0");
+    await checkOutcome(db, pilot, async () => { calls++; return "merged"; });
+    assert.equal(calls, 0);
+  }
+  db.prepare("UPDATE runs SET data=?").run(original);
+  db.exec("UPDATE wa_runs SET check_after_ms=0");
+  await checkOutcome(db, pilot, async () => {
+    calls++;
+    db.prepare("UPDATE runs SET data=?").run(bad);
+    return "merged";
+  });
+  assert.equal(calls, 1);
+  assert.equal(db.prepare("SELECT 1 FROM wa_outcomes").get(), undefined);
+  assert.equal(db.prepare("SELECT 1 FROM wa_outbox WHERE effect_key LIKE 'outcome/%'").get(), undefined);
+});
+
 test("revocation during polling discards the outcome and never schedules delivery", async t => {
   const { db, grantId } = await handedOff(t);
   await checkOutcome(db, pilot, async () => {
