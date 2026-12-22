@@ -9,7 +9,7 @@ import { checkOutcome } from "../../src/whatsapp/outcomes.js";
 import { grantRequester, issueInvitation, revokeRequester } from "../../src/whatsapp/identity.js";
 import { dispatchOne } from "../../src/whatsapp/transport.js";
 import { workOnce } from "../../src/whatsapp/worker.js";
-import { config, message, payload, scope, sender, time } from "./fixture.js";
+import { config, fixture, message, payload, scope, sender, time } from "./fixture.js";
 import { pilot, reply, setup } from "./preview-fixture.js";
 
 function tap(event: string, id: string, prompt = 2, kind = "button") {
@@ -85,7 +85,9 @@ test("approval is one-use, locks the preview, and only confirms handoff after Gi
   assert.equal(db.prepare("SELECT status FROM runs").get()?.status, "handed_off");
   assert.equal(db.prepare("SELECT active_job_id FROM wa_runs").get()?.active_job_id, null);
   await dispatch();
-  assert.match(sent[2].text!.body, /Preview 1 for #10 is ready/);
+  assert.match(sent[2].text!.body, /already approved this version/);
+  await dispatch();
+  assert.match(sent[3].text!.body, /Preview 1 for #10 is ready/);
   await deliver(reply("edit-after", "darker"), tap("again", id));
   assert.equal(db.prepare("SELECT count(*) n FROM jobs").get()?.n, 2);
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
@@ -290,11 +292,13 @@ for (const reason of ["closed window", "failed receipt"]) {
     if (reason === "closed window") db.prepare("UPDATE wa_contacts SET last_user_ms=?").run(Date.now() - day);
     await dispatch();
     if (reason === "failed receipt") await receipt(1, "failed");
-    const count = sent.length;
+    let count = sent.length;
     await deliver(message("edit", "make it darker", 4), message("approve", "APPROVE", 5), message("list", "REQUESTS", 6));
     assert.equal(db.prepare("SELECT 1 FROM jobs WHERE type='iterate'").get(), undefined);
     assert.equal(db.prepare("SELECT 1 FROM wa_actions WHERE action='approve'").get(), undefined);
     assert.equal(db.prepare("SELECT source_id FROM wa_actions WHERE action='select'").get()?.source_id, null);
+    await dispatch();
+    assert.match(sent[count++].text!.body, /Send REQUESTS to see your previews/);
     await dispatch();
     const rows = sent[count].interactive!.action.sections[0].rows;
     assert.deepEqual(rows.map(row => row.title), ["#10 · v1"]);
@@ -308,7 +312,7 @@ for (const reason of ["closed window", "failed receipt"]) {
   });
 }
 
-test("RESEND recovers a suppressed proof once and never retries a pending or uncertain send", async t => {
+test("RESEND recovers a suppressed proof once and repeats an uncertain send only when asked", async t => {
   const { db, deliver, dispatch, sent, makePreview, graph } = await setup(t);
   const offset = day / 1000;
   t.mock.timers.enable({ apis: ["Date"], now: (time + offset + 6) * 1000 });
@@ -317,13 +321,16 @@ test("RESEND recovers a suppressed proof once and never retries a pending or unc
   assert.equal(db.prepare("SELECT state FROM wa_outbox WHERE revision=1").get()?.state, "suppressed");
   t.mock.timers.tick(5000);
   await deliver(message("get", "RESEND", offset + 7), message("again", "RESEND", offset + 8));
-  assert.equal(db.prepare("SELECT count(*) n FROM wa_outbox WHERE state='pending'").get()?.n, 1);
+  assert.equal(db.prepare("SELECT count(*) n FROM wa_outbox WHERE state='pending' AND effect_key GLOB 'resend/*'").get()?.n, 1);
   await dispatchOne(db, pilot, { ...graph, send: async () => ({ state: "unknown" }) });
   assert.equal(db.prepare("SELECT state FROM wa_outbox WHERE effect_key GLOB 'resend/*'").get()?.state, "unknown");
-  await deliver(message("retry", "RESEND", offset + 9), message("browse", "REQUESTS", offset + 10));
-  await dispatch();
-  assert.equal(sent.length, 0);
-  assert.equal(db.prepare("SELECT 1 FROM wa_outbox WHERE state='pending'").get(), undefined);
+  for (let n = 0; n < 3; n++) await dispatch();
+  assert.equal(sent.some(item => item.image), false);
+  assert.match(sent.at(-1)!.text!.body, /not sure preview 1 reached you/);
+  await deliver(message("retry", "RESEND", offset + 9));
+  assert.equal(db.prepare("SELECT count(*) n FROM wa_outbox WHERE state='unknown'").get()?.n, 1);
+  for (let n = 0; n < 2; n++) await dispatch();
+  assert.ok(sent.some(item => item.image || item.interactive));
 });
 
 test("a clear single request accepts feedback while an unknown quote never falls back to it", async t => {
@@ -370,6 +377,38 @@ test("handoff refuses a changed head and never promotes a different commit", asy
   assert.equal(db.prepare("SELECT status FROM runs").get()?.status, "proof");
   await dispatch();
   assert.match(sent[2].text!.body, /couldn’t confirm/);
+});
+
+test("a blocked handoff can be approved again, answers every attempt, and hands off once", async t => {
+  const { db, runId, deliver, id, sent, dispatch } = await approval(t);
+  const gh = github(runId);
+  gh.head.sha = "2".repeat(40);
+  await deliver(tap("ok1", id));
+  await handoffOnce(db, pilot, gh.connect);
+  await dispatch();
+  assert.match(sent[2].text!.body, /Nothing was sent.*Reply APPROVE/);
+  await deliver(tap("ok1-again", id)); // The spent button cannot approve again.
+  assert.equal(db.prepare("SELECT handoff FROM wa_approvals").get()?.handoff, "blocked");
+  await deliver(reply("ask2", "APPROVE"));
+  await dispatch();
+  await deliver(tap("ok2", sent[3].interactive!.action.buttons[0].reply.id, 4));
+  await handoffOnce(db, pilot, gh.connect);
+  await dispatch();
+  assert.match(sent[4].text!.body, /Nothing was sent/); // The second failure is not dropped as a duplicate.
+  assert.equal(gh.comments.length, 0);
+  gh.head.sha = "1".repeat(40);
+  await deliver(reply("ask3", "looks good"));
+  await dispatch();
+  const last = sent[5].interactive!.action.buttons[0].reply.id;
+  await deliver(tap("ok3", last, 6), tap("ok3-again", last, 6));
+  await handoffOnce(db, pilot, gh.connect);
+  await dispatch();
+  assert.equal(gh.comments.length, 1);
+  assert.deepEqual({ ...db.prepare("SELECT count(*) n, max(handoff) handoff FROM wa_approvals").get() }, { n: 1, handoff: "done" });
+  assert.match(sent[6].text!.body, /ready for engineering review/);
+  assert.deepEqual(db.prepare("SELECT result FROM wa_audit WHERE action = 'handoff' ORDER BY rowid").all().map(row => row.result),
+    ["blocked", "blocked", "done"]);
+  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
 });
 
 test("a missing proof blocks handoff before GitHub access", async t => {
@@ -504,6 +543,7 @@ test("ambiguous feedback stays encrypted until a single request is selected, wit
   assert.equal(db.prepare("SELECT count(*) n FROM wa_outbox WHERE run_id IS NULL").get()?.n, 1);
   await deliver(tap("wrong", rows[1].id, 2, "list"), tap("pick", rows[1].id, 3, "list"),
     tap("sibling", rows[0].id, 3, "list"), tap("reuse", rows[1].id, 3, "list"));
+  assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE type='start'").get()?.n, 2);
   const edits = db.prepare("SELECT run_id,payload FROM jobs WHERE type='iterate'").all();
   assert.equal(edits.length, 1);
   assert.equal(edits[0].run_id, runId);
@@ -636,4 +676,32 @@ test("version two signs only its SHA via Octokit and promotes the matching draft
   assert.match(String(writes[1].data.query), /markPullRequestReadyForReview/);
   assert.deepEqual(writes[1].data.variables, { id: "a-node" });
   assert.equal(db.prepare("SELECT status FROM runs").get()?.status, "handed_off");
+});
+
+const starts = (db: Awaited<ReturnType<typeof setup>>["db"]) =>
+  db.prepare("SELECT s.data FROM wa_runs r JOIN runs s ON s.id = r.run_id ORDER BY r.rowid").all()
+    .map(row => JSON.parse(String(row.data)).request);
+
+for (const text of ["make the header blue", "Link colour should be green", "Close button is too small",
+  "Stop the banner from moving", "Close the gap under the header", "yes, make it blue", "हेडर नीला करो"]) {
+  test(`a first request needs no prefix: ${text}`, async t => {
+    const { db, deliver, enroll } = fixture(t);
+    await enroll();
+    const ask = message("ask", text, 3);
+    await deliver(message("yes", "START", 2), ask, ask);
+    assert.deepEqual(starts(db), [text]);
+    assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE type='start'").get()?.n, 1);
+  });
+}
+
+test("greetings, commands and reactions never start a request", async t => {
+  const { db, deliver, enroll } = fixture(t);
+  await enroll();
+  const texts = ["hi", "Hello!", "thanks 🙏", "👍", "help", "undo that", "looks good", "approve", "yes", "no",
+    "MOBILE", "RESEND", "CLOSE", "REQUESTS", "NEW", "confirm", "stop the messages", "close the request",
+    "stop the build", "approve and merge it", "yes please", "cancel the last one"];
+  await deliver(message("yes", "START", 2), ...texts.map((text, i) => message("t" + i, text, 3)));
+  assert.deepEqual(starts(db), []);
+  await deliver(message("off", "STOP", 4), message("late", "make the header blue", 5));
+  assert.deepEqual(starts(db), []);
 });

@@ -4,10 +4,11 @@ import { saveRun } from "../store.js";
 import type { Run } from "../types.js";
 import { activeRecipient, type Pilot } from "./access.js";
 import { whatsappAdapter } from "./adapter.js";
-import { hasStopReview } from "./consent.js";
+import { hasStopReview, onHold } from "./consent.js";
 import { authorizeRun, ownedRun } from "./events.js";
-import { audit, endpointId, seal, unseal, type Scope } from "./identity.js";
-import { buildPreview, publishedPreview, type Candidate, type Preview } from "./preview.js";
+import { audit, endpointId, noIdentityHold, seal, unseal, type Scope } from "./identity.js";
+import { buildPreview, failureText, publishedPreview, type Candidate, type Preview, type Refusal } from "./preview.js";
+import { answerQuestion } from "./question.js";
 import { immediate } from "./schema.js";
 
 type Work = {
@@ -17,7 +18,8 @@ type Work = {
   recheck: number;
 };
 
-function pick(db: DatabaseSync, pilot: Pilot) {
+/** Questions have their own lane, so an answer never waits behind a build. */
+function pick(db: DatabaseSync, pilot: Pilot, questions = false) {
   const endpoint = endpointId(db, pilot.destination);
   if (!endpoint || hasStopReview(db, endpoint)) return;
   return immediate(db, () => {
@@ -28,13 +30,15 @@ function pick(db: DatabaseSync, pilot: Pilot) {
         j.error IS 'publication_recheck' AS recheck
       FROM jobs j JOIN wa_runs r ON r.active_job_id = j.id AND r.run_id = j.run_id
       JOIN wa_events e ON e.job_id = j.id AND e.kind = 'inbound'
-      JOIN wa_grants g ON g.id = r.grant_id
+      JOIN wa_grants g ON g.id = r.grant_id JOIN wa_bindings b ON b.id = g.binding_id
+      JOIN runs s ON s.id = r.run_id
       LEFT JOIN wa_revisions v ON v.run_id = r.run_id AND v.revision = r.revision
       LEFT JOIN wa_publications p ON p.job_id = j.id AND p.run_id = r.run_id
       WHERE j.status = 'queued' AND j.type IN ('start','iterate') AND j.available_at <= ?
-        AND e.endpoint_id = ? AND g.playground_id = ? AND r.repo_id = ?
+        AND e.endpoint_id = ? AND g.playground_id = ? AND r.repo_id = ? AND ${noIdentityHold}
+        AND (CASE WHEN json_valid(s.data) THEN json_extract(s.data, '$.kind') END IS 'ask') = ?
       ORDER BY j.created_at, j.rowid LIMIT 1
-    `).get(Date.now(), endpoint, pilot.playground.id, pilot.repoId) as Work | undefined;
+    `).get(Date.now(), endpoint, pilot.playground.id, pilot.repoId, Number(questions)) as Work | undefined;
     if (!work) return;
     db.prepare("UPDATE jobs SET status = 'running', attempts = attempts + 1 WHERE id = ?").run(work.id);
     return work;
@@ -123,26 +127,39 @@ function abandon(db: DatabaseSync, work: Claim, reason: "inactive" | "interrupte
     }
     run.status = work.revision ? "proof" : "exited";
     release(db, work, run, work.revision, reason);
-    return;
+    return true;
   }
   db.prepare("UPDATE jobs SET status = 'failed', error = ?, payload = '{}' WHERE id = ?").run(reason, work.id);
   db.prepare(`UPDATE wa_runs SET active_job_id = NULL, version = version + 1
     WHERE run_id = ? AND active_job_id = ? AND closed_ms IS NOT NULL`).run(work.runId, work.id);
 }
 
-// Resume only the read-back of a checkpointed write. A build without a checkpoint is abandoned.
-export function recoverPreviewJobs(db: DatabaseSync) {
+/** Return interrupted work to the queue. A hold ends the attempt, never the request. */
+function requeueHeld(db: DatabaseSync, pilot: Pilot, work: Work) {
+  const endpoint = endpointId(db, pilot.destination);
+  if (!endpoint || !onHold(db, endpoint, work.grantId)) return false;
+  db.prepare("UPDATE jobs SET status = 'queued', attempts = ? WHERE id = ? AND status = 'running'").run(work.attempts, work.id);
+  return true;
+}
+
+// Resume only the read-back of a checkpointed write. Nothing was published without a checkpoint,
+// so that build can start again, as Slack jobs do, until it has used its three attempts.
+export function recoverPreviewJobs(db: DatabaseSync, key: Buffer) {
   immediate(db, () => {
     const interrupted = db.prepare(`
-      SELECT j.id, j.run_id AS runId, r.version, r.revision FROM jobs j
+      SELECT j.id, j.run_id AS runId, r.grant_id AS grantId, r.version, r.revision,
+        (j.attempts < 3 AND json_valid(s.data)) AS retry FROM jobs j
       JOIN wa_runs r ON r.active_job_id = j.id AND r.run_id = j.run_id
       JOIN runs s ON s.id = r.run_id AND s.surface = 'whatsapp'
       WHERE j.type IN ('start','iterate') AND j.status = 'running'
-    `).all() as Claim[];
+    `).all() as (Claim & { grantId: string; retry: number })[];
     for (const row of interrupted) {
-      if (db.prepare("SELECT 1 FROM wa_publications WHERE job_id = ?").get(row.id)) {
+      if (row.retry || db.prepare("SELECT 1 FROM wa_publications WHERE job_id = ?").get(row.id)) {
         db.prepare("UPDATE jobs SET status = 'queued', available_at = ? WHERE id = ?").run(Date.now(), row.id);
-      } else abandon(db, row, "interrupted");
+      } else if (abandon(db, row, "interrupted")) {
+        void whatsappAdapter(db, key, { runId: row.runId, grantId: row.grantId, effectKey: row.id })
+          .postRefuse("I was interrupted and couldn’t finish that. Please send it again.");
+      }
     }
   });
 }
@@ -164,6 +181,7 @@ export async function workOnce(db: DatabaseSync, pilot: Pilot, build = buildPrev
   });
   let preview: Preview | undefined;
   let failed = false;
+  let reason = "Please keep the request to a small visual or copy change.";
   let text = "";
   let timeout: NodeJS.Timeout | undefined;
   try {
@@ -171,7 +189,7 @@ export async function workOnce(db: DatabaseSync, pilot: Pilot, build = buildPrev
     if (!run) throw new Error("Inactive WhatsApp job");
     text = work.type === "start" ? run.request : JSON.parse(work.payload).text;
     if (typeof text !== "string" || !text.trim()) throw new Error("Empty WhatsApp job");
-    let task: Promise<Preview | undefined>;
+    let task: Promise<Preview | Refusal | undefined>;
     if (work.candidate) {
       const saved = JSON.parse(unseal(publicationContext(work), work.candidate, pilot.keys.encryption)) as Candidate;
       if (saved.key !== work.proofKey || saved.sha !== work.sha) throw new Error("Publication mismatch");
@@ -182,15 +200,18 @@ export async function workOnce(db: DatabaseSync, pilot: Pilot, build = buildPrev
       guard();
       task = build({ pilot, run, text, guard, checkpoint, previousSha: work.previousSha ?? undefined });
     }
-    preview = await Promise.race([
+    const result = await Promise.race([
       task,
       new Promise<never>((_, reject) => {
         timeout = setTimeout(() => reject(new Error("WhatsApp preview timeout")), LIMITS.jobTimeoutMs);
       }),
     ]);
+    if (result && "refused" in result) reason = result.refused.replace(/\s+/g, " ").trim().slice(0, 400) || reason;
+    else preview = result;
     guard();
-  } catch {
+  } catch (error) {
     failed = true;
+    reason = failureText(error);
   } finally {
     finished = true;
     clearTimeout(timeout);
@@ -199,19 +220,26 @@ export async function workOnce(db: DatabaseSync, pilot: Pilot, build = buildPrev
   immediate(db, () => {
     const authorization = authorized(db, pilot, work);
     const run = authorization?.run;
+    // Any publication checkpoint stays with the queued job.
+    if (!run && requeueHeld(db, pilot, work)) return;
     const publication = db.prepare("SELECT commit_sha, proof_key FROM wa_publications WHERE job_id = ?").get(work.id);
     if (publication && (!run || failed || !preview || publication.commit_sha !== preview.sha ||
         publication.proof_key !== preview.key)) {
-      return recoverPublication(db, work, Boolean(run) && !work.recheck && work.attempts < 3);
+      const retry = Boolean(run) && !work.recheck && work.attempts < 3;
+      recoverPublication(db, work, retry);
+      if (!retry && authorization?.deliver && !work.recheck) {
+        void whatsappAdapter(db, pilot.keys.encryption, target).postRefuse(
+          "I couldn’t confirm this change on GitHub. Please ask engineering to check it. I’ll send the preview once it’s confirmed.");
+      }
+      return;
     }
     if (!run) return abandon(db, work, "inactive");
     if (failed || !preview) {
       run.status = work.revision ? "proof" : failed ? "exited" : "refused";
       release(db, work, run, work.revision, failed ? "preview_failed" : undefined);
       const chat = whatsappAdapter(db, pilot.keys.encryption, { ...target, revision: work.revision || undefined });
-      const reason = failed ? "I couldn’t prepare this preview." : "Please keep the request to a small visual or copy change.";
       void chat.postRefuse(reason + (work.revision ?
-        ` Reply to preview ${work.revision} to try another edit.` : " Try again with NEW and a short description."));
+        ` Reply to preview ${work.revision} to try another edit.` : " Send a short description to try again."));
       return;
     }
     const revision = work.revision + 1;
@@ -232,5 +260,43 @@ export async function workOnce(db: DatabaseSync, pilot: Pilot, build = buildPrev
     }
     const chat = whatsappAdapter(db, pilot.keys.encryption, { ...target, revision, effectKey: `${revision}/desktop` });
     void chat.postProof(preview.proof, run);
+  });
+}
+
+/** Answer one question about the granted repository. It never edits, pushes or opens a pull request. */
+export async function answerOnce(db: DatabaseSync, pilot: Pilot, answer = answerQuestion) {
+  const work = pick(db, pilot, true);
+  if (!work) return;
+  const chat = whatsappAdapter(db, pilot.keys.encryption, { runId: work.runId, grantId: work.grantId, effectKey: work.id });
+  let text = "";
+  let timeout: NodeJS.Timeout | undefined;
+  try {
+    const run = authorized(db, pilot, work)?.run;
+    if (!run) throw new Error("Inactive WhatsApp job");
+    await chat.postOrUpdateStatus("Reading the project…");
+    text = await Promise.race([
+      answer(pilot, run.request, () => {
+        if (!authorized(db, pilot, work)) throw new Error("Expired WhatsApp job");
+      }),
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error("WhatsApp answer timeout")), LIMITS.jobTimeoutMs);
+      }),
+    ]);
+  } catch {
+    // The requester gets a fixed message. Clone and model errors can hold private data.
+  } finally {
+    clearTimeout(timeout);
+  }
+  immediate(db, () => {
+    const run = authorized(db, pilot, work)?.run;
+    if (!run) {
+      if (!requeueHeld(db, pilot, work)) abandon(db, work, "inactive");
+      return;
+    }
+    run.status = "exited";
+    run.exitReason = text ? "answered" : "answer_failed";
+    release(db, work, run, 0, text ? undefined : "answer_failed");
+    if (text) void chat.postAnswer(text, { footer: "_Reply to this message to ask more about the project._" });
+    else void chat.postRefuse("I couldn’t answer that. Try a tighter question.");
   });
 }

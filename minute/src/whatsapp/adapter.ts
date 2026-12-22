@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { splitAnswer } from "../ask.js";
 import type { ChatAdapter } from "../surfaces/types.js";
 import { seal } from "./identity.js";
 import { queueMessage } from "./outbox.js";
@@ -58,7 +59,16 @@ export function whatsappAdapter(db: DatabaseSync, key: Buffer, target: Target): 
     mention: () => "you",
     postOrUpdateStatus: (body, id) => Promise.resolve(id ?? send("status", { text: clip(body, 4096) })),
     postRefuse: reason => text("refuse", reason),
-    postAnswer: (body, options) => text("answer", [options?.title, body, options?.footer].filter(Boolean).join("\n\n")),
+    postAnswer: async (body, options) => {
+      const full = [options?.title, body, options?.footer].filter(Boolean).join("\n\n");
+      // Answers use Markdown bold. WhatsApp uses single asterisks. Leave quoted code as it is.
+      const formatted = full.split(/(```[\s\S]*?```|`[^`\n]*`)/)
+        .map((part, index) => index % 2 ? part : part.replace(/\*\*(.+?)\*\*/g, "*$1*")).join("");
+      splitAnswer(formatted).forEach((part, index) => {
+        queueContent(db, key, { ...target, effectKey: `answer/${target.effectKey}${index ? "/" + (index + 1) : ""}` },
+          { text: clip(part, 4096) });
+      });
+    },
     postProof: (proof, run) => {
       if (!target.revision || run.id !== target.runId || run.surface !== "whatsapp" || proof.skippedReason) {
         throw new Error("WhatsApp preview must identify a published revision");

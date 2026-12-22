@@ -4,9 +4,9 @@ import { z } from "zod";
 import { saveRun } from "../store.js";
 import { activeRecipient, type Pilot } from "./access.js";
 import { whatsappAdapter } from "./adapter.js";
-import { hasStopReview } from "./consent.js";
+import { hasStopReview, onHold } from "./consent.js";
 import { authorizeRun } from "./events.js";
-import { audit, endpointId } from "./identity.js";
+import { audit, endpointId, noIdentityHold } from "./identity.js";
 import { readProof } from "./proof.js";
 import { handoffRepository } from "./repository.js";
 import { immediate } from "./schema.js";
@@ -39,12 +39,12 @@ function pick(db: DatabaseSync, pilot: Pilot) {
       SELECT j.id, j.run_id AS runId, j.payload, j.attempts, r.grant_id AS grantId,
         e.id AS eventId, e.provider_ms AS providerMs, a.revision, v.proof_key AS proofKey
       FROM jobs j JOIN wa_runs r ON r.active_job_id = j.id AND r.run_id = j.run_id
-      JOIN wa_grants g ON g.id = r.grant_id
+      JOIN wa_grants g ON g.id = r.grant_id JOIN wa_bindings b ON b.id = g.binding_id
       JOIN wa_events e ON e.job_id = j.id AND e.kind = 'inbound'
       JOIN wa_approvals a ON a.run_id = r.run_id AND a.event_id = e.id
       JOIN wa_revisions v ON v.run_id = a.run_id AND v.revision = a.revision
       WHERE j.status = 'queued' AND j.type = 'handoff' AND j.available_at <= ?
-        AND e.endpoint_id = ? AND g.playground_id = ? AND r.repo_id = ?
+        AND e.endpoint_id = ? AND g.playground_id = ? AND r.repo_id = ? AND ${noIdentityHold}
       ORDER BY j.created_at, j.rowid LIMIT 1
     `).get(Date.now(), endpoint, pilot.playground.id, pilot.repoId) as Work | undefined;
     if (!work) return;
@@ -81,6 +81,12 @@ function authorized(db: DatabaseSync, pilot: Pilot, work: Work, intent: Intent) 
 
 function settle(db: DatabaseSync, pilot: Pilot, work: Work, intent: Intent | undefined, outcome: Outcome, closed: boolean) {
   const run = intent && authorized(db, pilot, work, intent);
+  const endpoint = endpointId(db, pilot.destination);
+  if (intent && !run && endpoint && onHold(db, endpoint, work.grantId)) {
+    // Resume from the saved phase after review. A write already attempted is only read back.
+    db.prepare("UPDATE jobs SET status = 'queued', attempts = ? WHERE id = ? AND status = 'running'").run(work.attempts, work.id);
+    return;
+  }
   if (!run && outcome === "done") outcome = "unknown";
   const changed = db.prepare(`UPDATE jobs SET status = ?, error = ?
     WHERE id = ? AND status = 'running' AND attempts = ?`)
@@ -110,12 +116,17 @@ function settle(db: DatabaseSync, pilot: Pilot, work: Work, intent: Intent | und
   // verify the merged flag and send the appropriate terminal message.
   if (closed && outcome === "done") return;
   const chat = whatsappAdapter(db, pilot.keys.encryption, {
-    grantId: work.grantId, runId: work.runId, revision: work.revision, effectKey: String(work.revision),
+    grantId: work.grantId, runId: work.runId, revision: work.revision,
+    // The same preview can be blocked more than once, and each attempt needs its own answer.
+    effectKey: outcome === "done" ? String(work.revision) : work.eventId,
   });
   if (outcome === "done") {
     void chat.postHandoff(run, "");
   } else {
-    void chat.postRefuse(`I couldn’t confirm the handoff of preview ${work.revision} for #${run.prNumber}. Please ask engineering to check the pull request.`);
+    const failed = `I couldn’t confirm the handoff of preview ${work.revision} for #${run.prNumber}.`;
+    void chat.postRefuse(outcome === "blocked"
+      ? `${failed} Nothing was sent to engineering. Reply APPROVE to the preview to try again. If this keeps happening, ask engineering to check the pull request.`
+      : `${failed} Please ask engineering to check the pull request.`);
   }
 }
 

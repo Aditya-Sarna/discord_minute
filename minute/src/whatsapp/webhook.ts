@@ -3,13 +3,14 @@ import type { DatabaseSync } from "node:sqlite";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { loadConfig } from "../config.js";
+import { log } from "../logger.js";
 import { registerPilot } from "./runtime.js";
 import { inboundConsent, preferenceFor } from "./consent.js";
 import { acceptReceipt, startRequest } from "./events.js";
-import { routeReply } from "./routing.js";
+import { explain, routeReply } from "./routing.js";
 import { deliveryStatus } from "./outbox.js";
 import { recordGithubCallback } from "./outcomes.js";
-import { audit, endpointId, holdIdentityChange, identityKeys, receiptHorizonMs, redeemInvitation, senderTag, type Destination, type IdentityKeys } from "./identity.js";
+import { audit, endpointId, holdIdentityChange, identityKeys, isFuture, receiptHorizonMs, redeemInvitation, senderTag, type Destination, type IdentityKeys } from "./identity.js";
 
 const route = "/webhooks/whatsapp";
 const maxBodyBytes = 3 * 1024 * 1024;
@@ -37,6 +38,7 @@ const messageSchema = z.object({
   from_user_id: z.string().nullish(),
   system: z.object({ type: z.string() }).optional().catch(undefined),
   group_id: z.unknown(), context: z.unknown(),
+  image: z.unknown(), audio: z.unknown(), document: z.unknown(),
   text: z.object({ body: z.string() }).optional(),
   button: z.object({ payload: z.string() }).optional(),
   interactive: z.object({
@@ -74,7 +76,10 @@ function handleMessage(db: DatabaseSync, settings: Settings, message: Message, c
     const button = message.type === "button" ? message.button?.payload : message.type === "interactive" ?
       message.interactive?.button_reply?.id : undefined;
     const list = message.type === "interactive" ? message.interactive?.list_reply?.id : undefined;
-    const decision = preferenceFor(body ?? button ?? "");
+    const attachment = message.type === "image" ? message.image : message.type === "audio" ? message.audio :
+      message.type === "document" ? message.document : undefined;
+    const caption = z.object({ caption: z.string() }).safeParse(attachment);
+    const decision = preferenceFor(body ?? button ?? (caption.success ? caption.data.caption : ""));
     const bsuid = directSender(message, contacts);
     const tag = bsuid && senderTag(endpoint, bsuid, keys.lookup);
     if (message.type === "system" && message.group_id == null && identityChanges.has(message.system?.type ?? "")) {
@@ -89,7 +94,7 @@ function handleMessage(db: DatabaseSync, settings: Settings, message: Message, c
     }
 
     const sender = { ...destination, bsuid };
-    const validTime = providerMs > 0 && providerMs <= now && now - providerMs < receiptHorizonMs;
+    const validTime = providerMs > 0 && !isFuture(providerMs, now) && now - providerMs < receiptHorizonMs;
     const link = body?.match(/^link\s+(\S+)$/i);
     let binding: string | undefined;
     if (link && validTime && !message.context) {
@@ -115,23 +120,26 @@ function handleMessage(db: DatabaseSync, settings: Settings, message: Message, c
       scope: { ...playground, endpointId: endpoint }, sender, lookupKey: keys.lookup,
       providerMs, receiptId: receipt.id, encryption: keys.encryption, text: body ?? "",
     };
-    if (message.context != null) {
-      const quote = z.object({
-        id: z.string(), forwarded: z.literal(false).optional(), frequently_forwarded: z.literal(false).optional(),
-      }).safeParse(message.context);
-      if (!quote.success) return { decision: "unsupported" };
-      const quoted = quote.data.id;
-      if (body) return routeReply(db, { ...input, quoted }, now);
-      const kind = list ? "list" : "button";
-      const id = list ?? button;
-      if (message.type !== "interactive" || !id || (list && button) ||
-          (message.interactive?.type && message.interactive.type !== kind + "_reply")) return { decision: "unsupported" };
-      return routeReply(db, { ...input, quoted, control: { kind, id } }, now);
-    }
-    if (!body) return { decision: "unsupported" };
-    const request = body.match(/^new\s+([\s\S]+)$/i);
-    if (!request) return routeReply(db, input, now);
-    return startRequest(db, { ...input, text: request[1] }, now);
+    const handle = () => {
+      if (message.context != null) {
+        const quote = z.object({
+          id: z.string(), forwarded: z.literal(false).optional(), frequently_forwarded: z.literal(false).optional(),
+        }).safeParse(message.context);
+        if (!quote.success) return { decision: "unsupported" };
+        const quoted = quote.data.id;
+        if (body) return routeReply(db, { ...input, quoted }, now);
+        const kind = list ? "list" : "button";
+        const id = list ?? button;
+        if (message.type !== "interactive" || !id || (list && button) ||
+            (message.interactive?.type && message.interactive.type !== kind + "_reply")) return { decision: "unsupported" };
+        return routeReply(db, { ...input, quoted, control: { kind, id } }, now);
+      }
+      if (!body) return { decision: "unsupported" };
+      const request = body.match(/^new\s+([\s\S]+)$/i);
+      if (!request) return routeReply(db, input, now);
+      return startRequest(db, { ...input, text: request[1] }, now);
+    };
+    return explain(db, input, message.type, handle(), now);
   }, now);
 }
 
@@ -181,7 +189,7 @@ function validSignature(raw: Buffer, header: string | string[] | undefined, secr
   return timingSafeEqual(expected, Buffer.from(header.slice(7), "hex"));
 }
 
-export function registerWhatsAppWebhook(app: FastifyInstance, db: DatabaseSync, env = process.env) {
+export function webhookSettings(env: NodeJS.ProcessEnv) {
   const secret = env.WHATSAPP_APP_SECRET?.trim();
   const verifyToken = env.WHATSAPP_WEBHOOK_VERIFY_TOKEN?.trim();
   const githubSecret = env.WHATSAPP_GITHUB_WEBHOOK_SECRET?.trim();
@@ -195,14 +203,31 @@ export function registerWhatsAppWebhook(app: FastifyInstance, db: DatabaseSync, 
     throw new Error("Configure distinct WhatsApp webhook secrets and valid app, WABA and phone number IDs");
   }
   const settings: Settings = { destination, keys: identityKeys(env) };
-  const playgroundId = env.WHATSAPP_PLAYGROUND_ID;
-  const repoId = env.WHATSAPP_REPO_ID;
-  if (playgroundId && repoId && /^\d+$/.test(repoId)) {
-    const matches = loadConfig().playgrounds.filter(p => p.id === playgroundId);
-    if (matches.length === 1 && matches[0].allow.paths.some(path => path.trim())) {
-      settings.playground = { playgroundId, repoId };
-      registerPilot(app, db, { destination, keys: settings.keys, playground: matches[0], repoId }, env);
-    }
+  const playgroundId = env.WHATSAPP_PLAYGROUND_ID?.trim();
+  const repoId = env.WHATSAPP_REPO_ID?.trim();
+  // Leaving both blank only records messages and opt-outs. Anything else must name one usable project.
+  if (!playgroundId && !repoId) return { settings, secret, verifyToken, githubSecret, playground: undefined };
+  if (!playgroundId || !repoId || !/^\d+$/.test(repoId)) {
+    throw new Error("Set both WHATSAPP_PLAYGROUND_ID and a numeric WHATSAPP_REPO_ID, or leave both blank");
+  }
+  const matches = loadConfig().playgrounds.filter(p => p.id === playgroundId);
+  if (matches.length !== 1) throw new Error("WHATSAPP_PLAYGROUND_ID must match exactly one playground in minute.config.yaml");
+  if (!matches[0].allow.paths.some(path => path.trim())) {
+    throw new Error("The WHATSAPP_PLAYGROUND_ID playground needs at least one allowed path");
+  }
+  settings.playground = { playgroundId, repoId };
+  return { settings, secret, verifyToken, githubSecret, playground: matches[0] };
+}
+
+export function registerWhatsAppWebhook(app: FastifyInstance, db: DatabaseSync, env = process.env) {
+  const configured = webhookSettings(env);
+  if (!configured) return;
+  const { settings, secret, verifyToken, githubSecret, playground } = configured;
+  const { destination, keys } = settings;
+  if (playground && settings.playground) {
+    registerPilot(app, db, { destination, keys, playground, repoId: settings.playground.repoId }, env);
+  } else {
+    log.warn("WhatsApp requests are off. Set WHATSAPP_PLAYGROUND_ID and WHATSAPP_REPO_ID to turn them on");
   }
 
   app.register(async receiver => {
