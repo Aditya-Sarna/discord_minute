@@ -144,15 +144,16 @@ function receive(db: DatabaseSync, settings: Settings, entries: unknown[]) {
       for (const rawStatus of value.statuses ?? []) {
         const parsed = statusSchema.safeParse(rawStatus);
         if (!parsed.success) continue;
-        const { id, timestamp, status } = parsed.data;
+        const { id, timestamp, status, biz_opaque_callback_data: callback } = parsed.data;
         const providerMs = milliseconds(timestamp);
         if (!providerMs) continue;
+        const reconcile = (endpoint: string) => deliveryStatus(db, endpoint, id, status, callback, now);
         acceptReceipt(db, {
           ...destination, kind: `status:${status}`, wamid: id, providerMs,
         }, receipt => {
-          deliveryStatus(db, receipt.endpointId, id, status, parsed.data.biz_opaque_callback_data, now);
+          reconcile(receipt.endpointId);
           return { decision: "delivery_status" };
-        }, now);
+        }, now, callback ? reconcile : undefined);
       }
     }
   }

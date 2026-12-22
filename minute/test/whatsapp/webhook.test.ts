@@ -5,7 +5,7 @@ import { closeDb, openDb } from "../../src/db.js";
 import { change, config, fixture, message, path, payload, scope, sender, signature, time } from "./fixture.js";
 import { finishReview, operatorStop } from "../../src/whatsapp/consent.js";
 import { grantRequester, issueInvitation, revokeRequester, unlinkSender } from "../../src/whatsapp/identity.js";
-import { claimMessage, queueMessage } from "../../src/whatsapp/outbox.js";
+import { claimMessage, queueMessage, recordSendResult } from "../../src/whatsapp/outbox.js";
 import { migrateWhatsApp } from "../../src/whatsapp/schema.js";
 import { registerWhatsAppWebhook } from "../../src/whatsapp/webhook.js";
 
@@ -194,6 +194,36 @@ test("repeating START keeps the current consent period and STOP wins timestamp t
     message("pre-stop", "NEW green header", 5), message("post-stop", "NEW dark header", 10));
   assert.equal(db.prepare("SELECT decision FROM wa_events WHERE wamid='wamid.pre-stop'").get()?.decision, "denied");
   assert.equal(db.prepare("SELECT decision FROM wa_events WHERE wamid='wamid.post-stop'").get()?.decision, "queued");
+});
+
+test("a duplicate status can link an unknown send once without losing stronger evidence", async t => {
+  const { db, deliver, enroll, post } = fixture(t);
+  const { grantId } = await enroll();
+  await deliver(message("start", "START", 2));
+  const id = queueMessage(db, { grantId, effectKey: "select/1", dueMs: 0, payloadRef: "private" });
+  const claim = claimMessage(db, id, () => true)!;
+  assert.ok(recordSendResult(db, id, claim.attempts, { state: "unknown" }));
+  const row = () => db.prepare("SELECT * FROM wa_outbox WHERE id = ?").get(id)!;
+  const status = async (value: string, callback?: string) => {
+    const batch = payload();
+    batch.entry[0].changes = [change([], { statuses: [{
+      id: "wamid.ack", timestamp: String(time + 5), status: value, biz_opaque_callback_data: callback,
+    }] })];
+    assert.equal((await post(JSON.stringify(batch))).statusCode, 200);
+  };
+  await status("delivered");
+  await status("read");
+  await status("delivered", "00000000-0000-4000-8000-000000000001");
+  assert.equal(row().state, "unknown");
+  await status("delivered", claim.callbackId);
+  assert.equal(row().state, "accepted");
+  assert.equal(row().delivery, "read");
+  assert.equal(row().payload_ref, null);
+  const settled = row();
+  await status("delivered", claim.callbackId);
+  assert.deepEqual(row(), settled);
+  assert.equal(db.prepare("SELECT count(*) n FROM wa_events WHERE wamid = 'wamid.ack'").get()?.n, 2);
+  assert.equal(db.prepare("SELECT last_user_ms FROM wa_contacts").get()?.last_user_ms, (time + 2) * 1000);
 });
 
 test("a late STOP separates opt-ins without overriding a newer START or cancelling later work twice", async t => {

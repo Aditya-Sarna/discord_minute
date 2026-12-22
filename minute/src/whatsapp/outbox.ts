@@ -99,13 +99,8 @@ export function recordSendResult(db: DatabaseSync, id: string, attempt: number, 
   if (updated && result.state === "accepted") {
     // A status without callback data can precede the HTTP response that supplies the wamid.
     const endpoint = String(updated.endpoint_id);
-    for (const status of ["read", "delivered", "failed", "sent"] as const) {
-      if (db.prepare("SELECT 1 FROM wa_events WHERE endpoint_id = ? AND wamid = ? AND kind = ?")
-        .get(endpoint, result.wamid, "status:" + status)) {
-        deliveryStatus(db, endpoint, result.wamid, status, undefined, now);
-        break;
-      }
-    }
+    const status = recordedStatus(db, endpoint, result.wamid);
+    if (status) deliveryStatus(db, endpoint, result.wamid, status, undefined, now);
   }
   return Boolean(updated);
 }
@@ -114,15 +109,23 @@ export function recoverInterruptedSends(db: DatabaseSync, now = Date.now()): voi
   db.prepare("UPDATE wa_outbox SET state = 'unknown', updated_ms = ? WHERE state = 'sending'").run(now);
 }
 
+function recordedStatus(db: DatabaseSync, endpoint: string, wamid: string) {
+  const receipt = db.prepare("SELECT 1 FROM wa_events WHERE endpoint_id = ? AND wamid = ? AND kind = ?");
+  return (["read", "delivered", "failed", "sent"] as const)
+    .find(status => receipt.get(endpoint, wamid, "status:" + status));
+}
+
 /** A signed status can arrive before the send response or after a timeout. */
 export function deliveryStatus(db: DatabaseSync, endpoint: string, wamid: string,
   status: "sent" | "delivered" | "read" | "failed", callbackId: string | undefined, now: number) {
   if (callbackId) {
-    db.prepare(`
+    const linked = db.prepare(`
       UPDATE wa_outbox SET state = 'accepted', wamid = ?, payload_ref = NULL, updated_ms = ?
       WHERE endpoint_id = ? AND callback_id = ? AND state IN ('sending','unknown')
         AND NOT EXISTS (SELECT 1 FROM wa_outbox WHERE endpoint_id = ? AND wamid = ?)
     `).run(wamid, now, endpoint, callbackId, endpoint, wamid);
+    // A callback can also be the first link between a timed-out send and earlier receipts.
+    if (linked.changes) status = recordedStatus(db, endpoint, wamid) ?? status;
   }
   db.prepare(`UPDATE wa_outbox SET delivery = ? WHERE endpoint_id = ? AND wamid = ?
     AND (delivery IS NULL OR ? = 'read' OR (? = 'delivered' AND delivery <> 'read')
