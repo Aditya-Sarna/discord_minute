@@ -123,25 +123,33 @@ export function redeemInvitation(db: DatabaseSync, sender: VerifiedSender, token
   return binding;
 }
 
+// consent_ms orders preferences. Authorization starts at the first START on
+// this binding after the most recent STOP, even if callbacks arrived out of order.
+const consentStart = `coalesce((
+  SELECT min(opt.effective_ms) FROM wa_consent_events opt
+  WHERE opt.contact_id = c.id AND opt.decision = 'allowed' AND c.consent = 'allowed'
+    AND opt.effective_ms > b.linked_ms AND opt.effective_ms > coalesce((
+      SELECT max(stop.effective_ms) FROM wa_consent_events stop
+      WHERE stop.contact_id = c.id AND stop.decision = 'stopped'
+    ), 0)
+), c.consent_ms)`;
+
+export function interruptsOptIn(db: DatabaseSync, contact: string, stopMs: number) {
+  return Boolean(db.prepare(`
+    SELECT 1 FROM wa_contacts c JOIN wa_bindings b ON b.contact_id = c.id
+    WHERE c.id = ? AND b.revoked_ms IS NULL AND c.consent = 'allowed'
+      AND c.consent_ms > ? AND ${consentStart} <= ?
+  `).get(contact, stopMs, stopMs));
+}
+
 export function resolveRequester(db: DatabaseSync, scope: Scope, sender: VerifiedSender, lookupKey: Buffer, providerMs: number, now = Date.now()) {
   const endpoint = endpointId(db, sender);
   const tag = endpoint && senderTag(endpoint, sender.bsuid, lookupKey);
   if (endpoint !== scope.endpointId || !tag || !Number.isSafeInteger(providerMs) || providerMs > now ||
       providerMs <= now - receiptHorizonMs) return undefined;
-  // consent_ms orders preference messages. Work is valid throughout the current
-  // uninterrupted opt-in, including after a redundant START on this binding.
-  // Fall back to consent_ms for contacts predating the consent history.
   return db.prepare(`
     SELECT g.id AS grantId, b.id AS bindingId, m.id AS memberId, c.id AS contactId,
-      c.consent, c.last_user_ms AS lastUserMs,
-      coalesce((
-        SELECT min(opt.effective_ms) FROM wa_consent_events opt
-        WHERE opt.contact_id = c.id AND opt.decision = 'allowed' AND c.consent = 'allowed'
-          AND opt.effective_ms > b.linked_ms AND opt.effective_ms > coalesce((
-            SELECT max(stop.effective_ms) FROM wa_consent_events stop
-            WHERE stop.contact_id = c.id AND stop.decision = 'stopped'
-          ), 0)
-      ), c.consent_ms) AS consentMs
+      c.consent, c.last_user_ms AS lastUserMs, ${consentStart} AS consentMs
     FROM wa_grants g
     JOIN wa_bindings b ON b.id = g.binding_id
     JOIN wa_members m ON m.id = b.member_id

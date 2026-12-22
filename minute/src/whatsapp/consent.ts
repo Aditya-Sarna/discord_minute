@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { audit } from "./identity.js";
+import { audit, interruptsOptIn } from "./identity.js";
 import { immediate } from "./schema.js";
 
 type Preference = "allowed" | "stopped";
@@ -35,7 +35,12 @@ function changeConsent(db: DatabaseSync, change: Change): string {
     WHERE id = ? AND (consent_ms IS NULL OR consent_ms < ?
       OR (consent_ms = ? AND ? = 'stopped' AND consent <> 'stopped'))
   `).run(decision, effectiveMs, contactId, effectiveMs, effectiveMs, decision);
-  if (!updated.changes) return "stale_consent";
+  // A delayed STOP inside the current opt-in changes its history, even though
+  // the newer START remains in force. Retire outstanding controls and sends
+  // issued under the previous authorization. Older gaps have no further effect.
+  if (!updated.changes && !(decision === "stopped" && interruptsOptIn(db, contactId, effectiveMs))) {
+    return "stale_consent";
+  }
 
   if (decision === "stopped") {
     db.prepare(`
@@ -63,7 +68,7 @@ function changeConsent(db: DatabaseSync, change: Change): string {
     VALUES (?, ?, ?, ?, ?, 'minute-updates-v1', ?, ?, ?)
   `).run(randomUUID(), contactId, eventId, actor, source, decision, effectiveMs, now);
   audit(db, now, actor, "consent", contactId, decision, source);
-  return decision;
+  return updated.changes ? decision : "consent_interrupted";
 }
 
 /** Runs inside the receipt transaction, before project authorization. */

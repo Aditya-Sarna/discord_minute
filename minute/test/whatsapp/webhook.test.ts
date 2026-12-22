@@ -196,6 +196,30 @@ test("repeating START keeps the current consent period and STOP wins timestamp t
   assert.equal(db.prepare("SELECT decision FROM wa_events WHERE wamid='wamid.post-stop'").get()?.decision, "queued");
 });
 
+test("a late STOP separates opt-ins without overriding a newer START or cancelling later work twice", async t => {
+  const { db, deliver, enroll } = fixture(t);
+  const { grantId } = await enroll();
+  const pending = (key: string) => queueMessage(db, {
+    grantId, effectKey: "select/" + key, dueMs: 0, payloadRef: "private",
+  });
+  const decision = (id: string) => db.prepare("SELECT decision FROM wa_events WHERE wamid = ?")
+    .get("wamid." + id)?.decision;
+  await deliver(message("initial", "START", 2));
+  const old = pending("old");
+  const stop = message("late-stop", "STOP", 4);
+  await deliver(message("resume", "START", 6), message("repeat", "START", 9), stop,
+    message("before", "NEW old", 3), message("during", "NEW red", 5), message("after", "NEW blue", 7));
+  assert.equal(decision("before"), "denied");
+  assert.equal(decision("during"), "denied");
+  assert.equal(decision("after"), "queued");
+  assert.equal(db.prepare("SELECT consent_ms FROM wa_contacts").get()?.consent_ms, (time + 9) * 1000);
+  assert.equal(db.prepare("SELECT state FROM wa_outbox WHERE id = ?").get(old)?.state, "suppressed");
+  const fresh = pending("fresh");
+  await deliver(stop, message("older", "STOP", 3), message("same-time", "STOP", 4));
+  assert.ok(claimMessage(db, fresh, () => true));
+  assert.equal(db.prepare("SELECT count(*) n FROM wa_consent_events WHERE decision = 'stopped'").get()?.n, 1);
+});
+
 test("unresolved opt-out holds dispatch, and a revoked sender can still opt out", async t => {
   const { db, deliver, enroll } = fixture(t);
   const { grantId } = await enroll();
