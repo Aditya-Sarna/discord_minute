@@ -123,32 +123,61 @@ export function redeemInvitation(db: DatabaseSync, sender: VerifiedSender, token
   return binding;
 }
 
+// consent_ms orders preferences. Authorization starts at the first START on
+// this binding after the most recent STOP, even if callbacks arrived out of order.
+const consentStart = `coalesce((
+  SELECT min(opt.effective_ms) FROM wa_consent_events opt
+  WHERE opt.contact_id = c.id AND opt.decision = 'allowed' AND c.consent = 'allowed'
+    AND opt.effective_ms > b.linked_ms AND opt.effective_ms > coalesce((
+      SELECT max(stop.effective_ms) FROM wa_consent_events stop
+      WHERE stop.contact_id = c.id AND stop.decision = 'stopped'
+    ), 0)
+), c.consent_ms)`;
+
+export function interruptsOptIn(db: DatabaseSync, contact: string, stopMs: number) {
+  return Boolean(db.prepare(`
+    SELECT 1 FROM wa_contacts c JOIN wa_bindings b ON b.contact_id = c.id
+    WHERE c.id = ? AND b.revoked_ms IS NULL AND c.consent = 'allowed'
+      AND c.consent_ms > ? AND ${consentStart} <= ?
+  `).get(contact, stopMs, stopMs));
+}
+
+// Use the binding alias b in authorization, delivery and polling queries.
+// Without a verified sender, the operator must resolve the endpoint-wide hold.
+export const noIdentityHold = `NOT EXISTS (
+  SELECT 1 FROM wa_identity_reviews h JOIN wa_events e ON e.id = h.event_id
+  WHERE e.endpoint_id = b.endpoint_id AND (h.binding_id IS NULL OR h.binding_id = b.id)
+)`;
+
+export function holdIdentityChange(db: DatabaseSync, endpoint: string, event: string,
+  tag: Buffer | undefined, providerMs: number, now: number) {
+  const binding = tag && db.prepare(`
+    SELECT b.id, b.linked_ms FROM wa_bindings b JOIN wa_contacts c ON c.id = b.contact_id
+    WHERE b.endpoint_id = ? AND c.sender_tag = ? AND b.revoked_ms IS NULL
+  `).get(endpoint, tag);
+  // An earlier identity notice cannot invalidate a fresh link.
+  if (binding && providerMs > 0 && providerMs < Number(binding.linked_ms)) return "stale_identity";
+  db.prepare("INSERT INTO wa_identity_reviews(event_id, binding_id) VALUES (?, ?)")
+    .run(event, binding?.id ?? null);
+  audit(db, now, null, "identity", event, "held", binding ? "identity_changed" : "unresolved_identity");
+  return "identity_review";
+}
+
 export function resolveRequester(db: DatabaseSync, scope: Scope, sender: VerifiedSender, lookupKey: Buffer, providerMs: number, now = Date.now()) {
   const endpoint = endpointId(db, sender);
   const tag = endpoint && senderTag(endpoint, sender.bsuid, lookupKey);
   if (endpoint !== scope.endpointId || !tag || !Number.isSafeInteger(providerMs) || providerMs > now ||
       providerMs <= now - receiptHorizonMs) return undefined;
-  // consent_ms orders preference messages. Work is valid throughout the current
-  // uninterrupted opt-in, including after a redundant START on this binding.
-  // Fall back to consent_ms for contacts predating the consent history.
   return db.prepare(`
     SELECT g.id AS grantId, b.id AS bindingId, m.id AS memberId, c.id AS contactId,
-      c.consent, c.last_user_ms AS lastUserMs,
-      coalesce((
-        SELECT min(opt.effective_ms) FROM wa_consent_events opt
-        WHERE opt.contact_id = c.id AND opt.decision = 'allowed' AND c.consent = 'allowed'
-          AND opt.effective_ms > b.linked_ms AND opt.effective_ms > coalesce((
-            SELECT max(stop.effective_ms) FROM wa_consent_events stop
-            WHERE stop.contact_id = c.id AND stop.decision = 'stopped'
-          ), 0)
-      ), c.consent_ms) AS consentMs
+      c.consent, c.last_user_ms AS lastUserMs, ${consentStart} AS consentMs
     FROM wa_grants g
     JOIN wa_bindings b ON b.id = g.binding_id
     JOIN wa_members m ON m.id = b.member_id
     JOIN wa_contacts c ON c.id = b.contact_id AND c.endpoint_id = b.endpoint_id
     WHERE c.endpoint_id = ? AND c.sender_tag = ? AND g.playground_id = ? AND g.repo_id = ?
       AND g.revoked_ms IS NULL AND b.revoked_ms IS NULL AND m.disabled_ms IS NULL
-      AND g.granted_ms < ? AND b.linked_ms < ?
+      AND g.granted_ms < ? AND b.linked_ms < ? AND ${noIdentityHold}
   `).get(endpoint, tag, scope.playgroundId, scope.repoId, providerMs, providerMs) as {
     grantId: string; bindingId: string; memberId: string; contactId: string;
     consent: "unknown" | "allowed" | "stopped"; consentMs: number | null; lastUserMs: number | null;
@@ -161,7 +190,7 @@ export function grantRequester(db: DatabaseSync, scope: Scope, binding: string, 
       SELECT 1 FROM wa_bindings b JOIN wa_members m ON m.id = b.member_id
       JOIN wa_endpoints e ON e.id = b.endpoint_id
       WHERE b.id = ? AND e.id = ? AND e.disabled_ms IS NULL
-        AND m.disabled_ms IS NULL AND b.revoked_ms IS NULL
+        AND m.disabled_ms IS NULL AND b.revoked_ms IS NULL AND ${noIdentityHold}
     `).get(binding, scope.endpointId);
     if (!allowed) throw new Error("WhatsApp binding is unavailable");
     const existing = db.prepare("SELECT id, repo_id FROM wa_grants WHERE binding_id = ? AND playground_id = ? AND revoked_ms IS NULL")

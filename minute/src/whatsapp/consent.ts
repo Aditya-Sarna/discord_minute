@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { audit } from "./identity.js";
+import { audit, interruptsOptIn } from "./identity.js";
 import { immediate } from "./schema.js";
 
 type Preference = "allowed" | "stopped";
@@ -35,7 +35,12 @@ function changeConsent(db: DatabaseSync, change: Change): string {
     WHERE id = ? AND (consent_ms IS NULL OR consent_ms < ?
       OR (consent_ms = ? AND ? = 'stopped' AND consent <> 'stopped'))
   `).run(decision, effectiveMs, contactId, effectiveMs, effectiveMs, decision);
-  if (!updated.changes) return "stale_consent";
+  // A delayed STOP inside the current opt-in changes its history, even though
+  // the newer START remains in force. Retire outstanding controls and sends
+  // issued under the previous authorization. Older gaps have no further effect.
+  if (!updated.changes && !(decision === "stopped" && interruptsOptIn(db, contactId, effectiveMs))) {
+    return "stale_consent";
+  }
 
   if (decision === "stopped") {
     db.prepare(`
@@ -63,7 +68,7 @@ function changeConsent(db: DatabaseSync, change: Change): string {
     VALUES (?, ?, ?, ?, ?, 'minute-updates-v1', ?, ?, ?)
   `).run(randomUUID(), contactId, eventId, actor, source, decision, effectiveMs, now);
   audit(db, now, actor, "consent", contactId, decision, source);
-  return decision;
+  return updated.changes ? decision : "consent_interrupted";
 }
 
 /** Runs inside the receipt transaction, before project authorization. */
@@ -104,13 +109,25 @@ export function operatorStop(db: DatabaseSync, endpoint: string, binding: string
   });
 }
 
-export function finishStopReview(db: DatabaseSync, endpoint: string, eventId: string, operator: string, now = Date.now()) {
+export function finishReview(db: DatabaseSync, endpoint: string, eventId: string, operator: string, now = Date.now()) {
   return immediate(db, () => {
+    const hold = db.prepare(`
+      SELECT h.binding_id, b.revoked_ms FROM wa_identity_reviews h JOIN wa_events e ON e.id = h.event_id
+      LEFT JOIN wa_bindings b ON b.id = h.binding_id
+      WHERE e.endpoint_id = ? AND e.id = ? AND e.decision = 'identity_review'
+    `).get(endpoint, eventId);
+    if (hold) {
+      if (hold.binding_id && hold.revoked_ms === null) throw new Error("Unlink the affected binding before review");
+      db.prepare("DELETE FROM wa_identity_reviews WHERE event_id = ?").run(eventId);
+      db.prepare("UPDATE wa_events SET decision = 'identity_reviewed' WHERE id = ?").run(eventId);
+      audit(db, now, operator, "review", eventId, "resolved", "identity_reviewed");
+      return;
+    }
     const updated = db.prepare(`
       UPDATE wa_events SET decision = 'stop_reviewed'
       WHERE id = ? AND endpoint_id = ? AND decision = 'stop_review'
     `).run(eventId, endpoint);
-    if (!updated.changes) throw new Error("No pending stop review for this endpoint");
+    if (!updated.changes) throw new Error("No pending review for this endpoint");
     audit(db, now, operator, "review", eventId, "resolved", "stop_reviewed");
   });
 }
