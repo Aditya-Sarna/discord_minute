@@ -172,6 +172,29 @@ test("polling handles changes requested after STOP without sending a notificatio
   assert.equal(db.prepare("SELECT state FROM wa_outbox WHERE effect_key LIKE 'outcome/%'").get()?.state, "suppressed");
 });
 
+test("outcome polling validates stored ownership before and after the GitHub lookup", async t => {
+  const { db } = await handedOff(t);
+  const original = String(db.prepare("SELECT data FROM runs").get()?.data);
+  const bad = JSON.stringify({ ...JSON.parse(original), requesterId: "different-member" });
+  let calls = 0;
+  for (const data of [bad, "{"]) {
+    db.prepare("UPDATE runs SET data=?").run(data);
+    db.exec("UPDATE wa_runs SET check_after_ms=0");
+    await checkOutcome(db, pilot, async () => { calls++; return "merged"; });
+    assert.equal(calls, 0);
+  }
+  db.prepare("UPDATE runs SET data=?").run(original);
+  db.exec("UPDATE wa_runs SET check_after_ms=0");
+  await checkOutcome(db, pilot, async () => {
+    calls++;
+    db.prepare("UPDATE runs SET data=?").run(bad);
+    return "merged";
+  });
+  assert.equal(calls, 1);
+  assert.equal(db.prepare("SELECT 1 FROM wa_outcomes").get(), undefined);
+  assert.equal(db.prepare("SELECT 1 FROM wa_outbox WHERE effect_key LIKE 'outcome/%'").get(), undefined);
+});
+
 test("revocation during polling discards the outcome and never schedules delivery", async t => {
   const { db, grantId } = await handedOff(t);
   await checkOutcome(db, pilot, async () => {
@@ -180,6 +203,27 @@ test("revocation during polling discards the outcome and never schedules deliver
   });
   assert.equal(db.prepare("SELECT 1 FROM wa_outcomes").get(), undefined);
   assert.equal(db.prepare("SELECT 1 FROM wa_outbox WHERE effect_key LIKE 'outcome/%'").get(), undefined);
+});
+
+test("a delayed STOP invalidates a queued approval despite a later opt-in", async t => {
+  const { db, id, runId, deliver } = await approval(t);
+  const gh = github(runId);
+  await deliver(tap("approve", id), message("restart", "START", 10), message("late", "STOP", 9));
+  await handoffOnce(db, pilot, gh.connect);
+  assert.equal(db.prepare("SELECT handoff FROM wa_approvals").get()?.handoff, "blocked");
+  assert.equal(gh.comments.length + gh.ready.length, 0);
+});
+
+test("expired buttons return a generic notice only to an eligible requester", async t => {
+  const { db, id, deliver, dispatch, sent } = await approval(t);
+  db.exec("UPDATE wa_actions SET expires_ms = 0");
+  await deliver({ ...tap("outsider", id), from_user_id: "US.999" });
+  assert.equal(db.prepare("SELECT id FROM wa_outbox WHERE state='pending'").get(), undefined);
+  await deliver(tap("expired", id), tap("expired", id));
+  await dispatch();
+  assert.match(sent[2].text!.body, /unavailable/i);
+  assert.doesNotMatch(sent[2].text!.body, /#10|Blue header|https?:/);
+  assert.equal(db.prepare("SELECT 1 FROM wa_approvals").get(), undefined);
 });
 
 test("wrong sender, forged, expired, forwarded, mismatched and textual confirmations have no authority", async t => {
@@ -527,7 +571,11 @@ test("a second granted sender has an independent list and cannot use the first s
     message("list2", "REQUESTS", 14, second));
   await dispatch();
   assert.equal(sent[3].recipient, second);
-  assert.deepEqual(sent[3].interactive!.action.sections[0].rows.map(row => row.title), ["#12 · v1"]);
+  assert.match(sent[3].text!.body, /unavailable/i);
+  assert.doesNotMatch(sent[3].text!.body, /#10|Blue header/);
+  await dispatch();
+  assert.equal(sent[4].recipient, second);
+  assert.deepEqual(sent[4].interactive!.action.sections[0].rows.map(row => row.title), ["#12 · v1"]);
   assert.equal(db.prepare("SELECT 1 FROM wa_approvals").get(), undefined);
   assert.equal(db.prepare("SELECT 1 FROM jobs WHERE type='iterate'").get(), undefined);
   await deliver(tap("owner", id));
@@ -559,7 +607,9 @@ test("version two signs only its SHA via Octokit and promotes the matching draft
   await dispatch();
   await deliver(tap("obsolete", id), reply("approve2", "approve", 3));
   await dispatch();
-  await deliver(tap("tap2", sent[3].interactive!.action.buttons[0].reply.id, 4));
+  assert.match(sent[3].text!.body, /unavailable/i);
+  await dispatch();
+  await deliver(tap("tap2", sent[4].interactive!.action.buttons[0].reply.id, 5));
   assert.equal(db.prepare("SELECT revision FROM wa_approvals").get()?.revision, 2);
   const prior = process.env.GITHUB_TOKEN;
   process.env.GITHUB_TOKEN = "local-test-token";

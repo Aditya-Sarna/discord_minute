@@ -329,6 +329,11 @@ export function migrateWhatsApp(db: DatabaseSync): void {
     if (versions.length > migrations.length || versions.some((row, i) => row.version !== i + 1)) {
       throw new Error("Unsupported WhatsApp schema version");
     }
+    // Install on existing pilot databases without renumbering later feature migrations.
+    db.exec(`CREATE TABLE IF NOT EXISTS wa_identity_reviews (
+      event_id TEXT PRIMARY KEY NOT NULL REFERENCES wa_events(id),
+      binding_id TEXT REFERENCES wa_bindings(id)
+    )`);
     if (versions.length === migrations.length) return;
     for (let i = versions.length; i < migrations.length; i++) {
       db.exec(migrations[i]);

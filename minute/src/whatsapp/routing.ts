@@ -131,6 +131,20 @@ function feedback(db: DatabaseSync, input: Reply, owner: Owner, text: string): R
   return { decision: "resend" };
 }
 
+// Call only after verifying the sender's grant and current consent. Do not
+// reveal whether a different person, request or revision exists.
+function unavailable(db: DatabaseSync, input: Pick<Reply, "receiptId" | "encryption">,
+  requester: Owner["requester"], decision: string): Result {
+  const { grantId, memberId } = requester;
+  const pending = db.prepare(`SELECT 1 FROM wa_outbox WHERE grant_id = ?
+    AND effect_key GLOB 'select/unavailable/*' AND state IN ('pending','sending')`).get(grantId);
+  if (!pending && takeToken("unavailable:whatsapp:" + memberId, LIMITS.iteratesPerUserHour, db)) {
+    queueContent(db, input.encryption, { grantId, effectKey: `select/unavailable/${input.receiptId}` as const },
+      { text: "That action is unavailable. Reply to your latest preview or send NEW with a fresh request." });
+  }
+  return { decision };
+}
+
 function applyControl(db: DatabaseSync, input: Reply, grantId: string, now: number): Result {
   const control = input.control;
   if (!control || !input.quoted || !/^[\w-]{32}$/.test(control.id)) return { decision: "invalid_action" };
@@ -199,7 +213,17 @@ export function routeReply(db: DatabaseSync, input: Reply, now = Date.now()): Re
   if (!requester || requester.consent !== "allowed" || providerMs <= (requester.consentMs ?? 0) ||
       hasStopReview(db, scope.endpointId)) return { decision: "denied" };
   const { grantId, memberId } = requester;
-  if (input.control) return applyControl(db, input, grantId, now);
+  if (input.control) {
+    const result = applyControl(db, input, grantId, now);
+    if (result.decision === "invalid_action" || result.decision === "stale_action") {
+      // A second tap on an already successful control is a replay, not a failure.
+      if (db.prepare(`SELECT 1 FROM wa_actions a JOIN wa_outbox o ON o.id = a.outbox_id
+        WHERE a.digest = ? AND a.used_event_id IS NOT NULL AND o.grant_id = ? AND o.wamid = ?`)
+        .get(actionDigest(input.control.id), grantId, input.quoted ?? "")) return result;
+      return unavailable(db, input, requester, result.decision);
+    }
+    return result;
+  }
   const text = clampRequest(input.text);
   const kind = feedbackKind(text);
   if (input.quoted !== undefined) {
@@ -209,10 +233,10 @@ export function routeReply(db: DatabaseSync, input: Reply, now = Date.now()): Re
         AND (effect_key GLOB 'proof/*' OR effect_key GLOB 'resend/*' OR effect_key GLOB 'recovery/*')
         AND o.delivery IS NOT 'failed'
     `).get(scope.endpointId, grantId, input.quoted);
-    if (!quoted) return { decision: "unknown_quote" };
+    if (!quoted) return unavailable(db, input, requester, "unknown_quote");
     const owner = authorizeRun(db, { ...input, runId: String(quoted.run_id) }, now);
-    if (!owner) return { decision: "denied" };
-    if (owner.revision !== quoted.revision) return { decision: "stale_preview" };
+    if (!owner) return unavailable(db, input, requester, "denied");
+    if (owner.revision !== quoted.revision) return unavailable(db, input, requester, "stale_preview");
     if (!ready(db, owner)) return { decision: "busy" };
     if ((quoted.mode === "template" || String(quoted.effect_key).startsWith("recovery/")) &&
         kind !== "desktop" && kind !== "mobile") {
