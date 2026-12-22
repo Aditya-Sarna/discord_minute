@@ -21,6 +21,7 @@ export function pilotStatus(db: DatabaseSync, endpoint: string, now = Date.now()
       JOIN wa_approvals a ON a.run_id = r.run_id AND a.revision = r.revision
       WHERE b.endpoint_id = ? AND r.closed_ms IS NULL AND a.handoff = 'done'`),
     holds: counts(`SELECT
+      (SELECT count(*) FROM wa_events WHERE endpoint_id = ? AND decision = 'identity_review') AS identities,
       (SELECT count(*) FROM jobs j JOIN wa_runs r ON r.active_job_id = j.id ${byEndpoint}
         WHERE b.endpoint_id = ? AND j.error = 'invalid_run') AS invalidRuns,
       (SELECT count(*) FROM wa_events WHERE endpoint_id = ? AND decision = 'stop_review') AS stops,
@@ -28,7 +29,7 @@ export function pilotStatus(db: DatabaseSync, endpoint: string, now = Date.now()
       (SELECT count(*) FROM wa_approvals a JOIN wa_runs r ON r.run_id = a.run_id ${byEndpoint}
         WHERE b.endpoint_id = ? AND a.handoff = 'unknown') AS handoffs,
       (SELECT count(*) FROM wa_publications p JOIN wa_runs r ON r.run_id = p.run_id ${byEndpoint}
-        WHERE b.endpoint_id = ? AND p.state = 'unknown') AS publications`, endpoint, endpoint, endpoint, endpoint, endpoint),
+        WHERE b.endpoint_id = ? AND p.state = 'unknown') AS publications`, endpoint, endpoint, endpoint, endpoint, endpoint, endpoint),
     messagesCreatedLast24h: counts(`SELECT count(*) AS total,
       count(*) FILTER (WHERE state = 'failed' OR delivery = 'failed') AS failed,
       count(*) FILTER (WHERE state = 'suppressed') AS suppressed,

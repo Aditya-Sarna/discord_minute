@@ -59,6 +59,14 @@ test("idle drafts expire locally, then private content, proofs and settled rows 
   assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
 });
 
+test("outstanding identity reviews survive receipt cleanup and remain visible", async t => {
+  const { db, deliver } = await setup(t);
+  await deliver({ ...message("change", "", 5), type: "system", system: { type: "user_changed_user_id" } });
+  pruneRecords(db, Date.now() + 40 * day);
+  assert.equal(pilotStatus(db, "ep").holds.identities, 1);
+  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+});
+
 test("a backup restores suppression, unsettled sends, holds and shared data across repeated maintenance", async t => {
   const { db, root, runId, grantId, deliver, makePreview, dispatch } = await setup(t);
   const preview = makePreview(1);

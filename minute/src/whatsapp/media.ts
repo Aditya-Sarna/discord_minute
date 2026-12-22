@@ -4,11 +4,11 @@ import { LIMITS } from "../limits.js";
 import { takeToken } from "../rate-limit.js";
 import { activeRecipient, type Pilot } from "./access.js";
 import { queueContent } from "./adapter.js";
-import { hasStopReview, inboundConsent, preferenceFor } from "./consent.js";
+import { hasStopReview, inboundConsent, onHold, preferenceFor } from "./consent.js";
 import { authorizeRun, startRequest, type RequesterInput } from "./events.js";
-import { endpointId, resolveRequester, seal, senderTag, unseal } from "./identity.js";
+import { endpointId, noIdentityHold, resolveRequester, seal, senderTag, unseal } from "./identity.js";
 import { mediaItem, type mediaProcessor } from "./media-files.js";
-import { actionDigest, feedbackKind, routeReply } from "./routing.js";
+import { actionDigest, feedbackKind, routeReply, unavailable } from "./routing.js";
 import { immediate } from "./schema.js";
 
 type Inbound = RequesterInput & { receiptId: string; quoted?: string; encryption: Buffer };
@@ -31,11 +31,11 @@ export function queueMedia(db: DatabaseSync, input: Inbound, kind: string, raw: 
         AND state = 'accepted' AND mode = 'session' AND delivery IS NOT 'failed'
         AND (effect_key GLOB 'proof/*' OR effect_key GLOB 'resend/*')
     `).get(input.scope.endpointId, who.grantId, input.quoted);
-    if (!source) return { decision: "unknown_quote" };
+    if (!source) return unavailable(db, input, who, "unknown_quote");
     runId = String(source.run_id);
     const owner = authorizeRun(db, { ...input, runId }, now);
     if (!owner || owner.revision !== source.revision || owner.run.status !== "proof" || owner.activeJobId) {
-      return { decision: "stale_preview" };
+      return unavailable(db, input, who, "stale_preview");
     }
     version = owner.version;
   }
@@ -55,20 +55,23 @@ export function queueMedia(db: DatabaseSync, input: Inbound, kind: string, raw: 
 
 export function confirmMedia(db: DatabaseSync, input: Inbound, id: string, now: number) {
   const who = access(db, input, now);
-  if (!who || !input.quoted || !/^media\.[\w-]{32}$/.test(id)) return { decision: "denied" };
+  if (!who || !input.quoted || !/^(?:media|request)\.[\w-]{32}$/.test(id)) return { decision: "denied" };
   const pending = db.prepare(`
-    SELECT m.event_id, m.encrypted, m.run_id FROM wa_media m JOIN wa_outbox o ON o.id = m.prompt_id
+    SELECT m.event_id, m.encrypted, m.run_id, m.prompt_id FROM wa_media m JOIN wa_outbox o ON o.id = m.prompt_id
     LEFT JOIN wa_runs r ON r.run_id = m.run_id
     WHERE m.digest = ? AND m.state = 'confirm' AND m.expires_ms > ? AND m.grant_id = ?
       AND o.grant_id = m.grant_id AND o.endpoint_id = ? AND o.wamid = ? AND o.state = 'accepted'
       AND o.delivery IS NOT 'failed' AND (m.run_id IS NULL OR (r.version = m.run_version AND r.closed_ms IS NULL))
   `).get(actionDigest(id), now, who.grantId, input.scope.endpointId, input.quoted);
-  if (!pending) return { decision: "invalid_action" };
+  if (!pending) return unavailable(db, input, who, "invalid_action");
   const event = String(pending.event_id);
   const { text, quoted } = JSON.parse(unseal(["extracted", event, who.grantId],
     pending.encrypted as Uint8Array, input.encryption)) as { text: string; quoted?: string };
   db.prepare(`UPDATE wa_media SET state = 'used', encrypted = NULL, digest = NULL,
     confirmed_event_id = ? WHERE event_id = ?`).run(input.receiptId, event);
+  // A typed request can share its list with existing previews. Using one row retires the others.
+  db.prepare("UPDATE wa_actions SET expires_ms = 0 WHERE outbox_id = ? AND used_event_id IS NULL").run(pending.prompt_id);
+  db.prepare("DELETE FROM wa_selections WHERE outbox_id = ?").run(pending.prompt_id);
   if (feedbackKind(text) !== "edit" || preferenceFor(text)) return { decision: "unsupported" };
   if (pending.run_id && quoted) return routeReply(db, { ...input, text, quoted }, now);
   if (pending.run_id || quoted) return { decision: "invalid_action" };
@@ -87,8 +90,9 @@ export async function processMedia(db: DatabaseSync, pilot: Pilot, extract: Retu
   const work = db.prepare(`
     UPDATE wa_media SET state = 'running' WHERE event_id = (
       SELECT m.event_id FROM wa_media m JOIN wa_events e ON e.id = m.event_id
-      JOIN wa_grants g ON g.id = m.grant_id WHERE m.state = 'queued' AND m.expires_ms > ?
-        AND e.endpoint_id = ? AND g.playground_id = ? AND g.repo_id = ?
+      JOIN wa_grants g ON g.id = m.grant_id JOIN wa_bindings b ON b.id = g.binding_id
+      WHERE m.state = 'queued' AND m.expires_ms > ?
+        AND e.endpoint_id = ? AND g.playground_id = ? AND g.repo_id = ? AND ${noIdentityHold}
       ORDER BY m.expires_ms LIMIT 1
     ) RETURNING event_id, grant_id, encrypted, run_id
   `).get(Date.now(), endpoint, pilot.playground.id, pilot.repoId);
@@ -125,6 +129,10 @@ export async function processMedia(db: DatabaseSync, pilot: Pilot, extract: Retu
   }
   immediate(db, () => {
     const active = current();
+    if (!active && onHold(db, endpoint, grant)) {
+      db.prepare("UPDATE wa_media SET state = 'queued' WHERE event_id = ? AND state = 'running'").run(event);
+      return;
+    }
     if (!active || !result || stop) {
       db.prepare(`UPDATE wa_media SET state = 'failed', encrypted = NULL WHERE event_id = ? AND state = 'running'`).run(event);
       if (!active) return;

@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { queueContent } from "../../src/whatsapp/adapter.js";
 import { day, inWindow, templatesFrom } from "../../src/whatsapp/delivery.js";
 import { cloudApi, dispatchOne } from "../../src/whatsapp/transport.js";
+import { clockSkewMs } from "../../src/whatsapp/identity.js";
 import { workOnce } from "../../src/whatsapp/worker.js";
 import { pilotStatus } from "../../src/whatsapp/status.js";
 import { change, message, time } from "./fixture.js";
@@ -16,7 +17,8 @@ const templates = templatesFrom({
 test("customer window is half-open and rejects future and missing timestamps", () => {
   const now = Date.now();
   assert.equal(inWindow(null, now), false);
-  assert.equal(inWindow(now + 1, now), false);
+  assert.equal(inWindow(now + clockSkewMs, now), true);
+  assert.equal(inWindow(now + clockSkewMs + 1, now), false);
   assert.equal(inWindow(now - day, now), false);
   assert.equal(inWindow(now - day + 1, now), true);
 });
@@ -174,7 +176,9 @@ test("expired preview sends only a verified static template, which cannot approv
   assert.equal(db.prepare("SELECT count(*) n FROM wa_actions").get()?.n, 0);
   assert.equal(db.prepare("SELECT count(*) n FROM jobs").get()?.n, 1);
   await dispatch();
-  assert.equal(sent[0].image?.id, "123");
+  assert.match(sent[0].text!.body, /Send REQUESTS to see your previews/);
+  await dispatch();
+  assert.equal(sent[1].image?.id, "123");
 });
 
 test("unapproved templates, arbitrary effects and expired controls never leave the service", async t => {

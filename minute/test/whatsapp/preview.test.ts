@@ -107,8 +107,10 @@ test("signed NEW, desktop, mobile, revision, stale quote and undo keep proofs se
   });
   assert.deepEqual(observed, ["darker", "1".repeat(40)]);
   await dispatch();
-  assert.match(sent[2].image!.caption, /Preview 2/);
-  await deliver(reply("old", "red"), reply("undo", "undo", 3));
+  assert.match(sent[2].text!.body, /Still working on that request/);
+  await dispatch();
+  assert.match(sent[3].image!.caption, /Preview 2/);
+  await deliver(reply("old", "red"), reply("undo", "undo", 4));
   assert.equal(db.prepare("SELECT decision FROM wa_events WHERE wamid='wamid.old'").get()?.decision, "stale_preview");
   await workOnce(db, pilot, async input => {
     observed = [input.text, input.previousSha];
@@ -149,8 +151,8 @@ test("an unreadable interrupted run is held without blocking recovery for anothe
   const { db, deliver, runId } = await setup(t);
   await deliver(message("other", "NEW another edit", 5));
   db.prepare("UPDATE runs SET data = '{' WHERE id = ?").run(runId);
-  db.exec("UPDATE jobs SET status = 'running'");
-  recoverPreviewJobs(db);
+  db.exec("UPDATE jobs SET status = 'running', attempts = 3");
+  recoverPreviewJobs(db, pilot.keys.encryption);
   assert.equal(db.prepare("SELECT error FROM jobs WHERE run_id = ?").get(runId)?.error, "invalid_run");
   assert.equal(db.prepare("SELECT error FROM jobs WHERE run_id <> ?").get(runId)?.error, "interrupted");
   assert.equal(db.prepare("SELECT 1 FROM jobs WHERE status = 'running'").get(), undefined);
@@ -169,8 +171,8 @@ test("failed edits preserve the last reviewable revision and permit retry", asyn
   assert.equal(db.prepare("SELECT revision FROM wa_runs").get()?.revision, 1);
   await deliver(reply("retry", "smaller"));
   assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE status='queued'").get()?.n, 1);
-  db.exec("UPDATE jobs SET status='running' WHERE status='queued'");
-  recoverPreviewJobs(db);
+  db.exec("UPDATE jobs SET status='running', attempts=3 WHERE status='queued'");
+  recoverPreviewJobs(db, pilot.keys.encryption);
   assert.equal(db.prepare("SELECT active_job_id FROM wa_runs").get()?.active_job_id, null);
   assert.equal(db.prepare("SELECT status FROM runs").get()?.status, "proof");
 });
@@ -185,11 +187,14 @@ test("changed preview bytes are never uploaded, recovery text accepts a delibera
   await dispatch();
   assert.equal(uploads.length, 0);
   assert.match(sent[0].text!.body, /RESEND/);
+  const before = sent.length;
   await deliver(reply("blocked", "change it"), reply("again", "RESEND"));
   assert.equal(db.prepare("SELECT count(*) n FROM jobs").get()?.n, 1);
   writeFileSync(path, Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.from("after.png1")]));
   await dispatch();
-  assert.equal(sent[1].image?.id, "123");
+  assert.match(sent[before].text!.body, /Send REQUESTS to see your previews/);
+  await dispatch();
+  assert.equal(sent[before + 1].image?.id, "123");
 });
 
 test("STOP between upload and message dispatch blocks the send", async t => {
@@ -236,7 +241,8 @@ test("adapter deduplicates effects, limits text, checks the window and quarantin
   await chat.postAnswer("a".repeat(4400));
   await chat.postAnswer("different");
   await dispatch();
-  assert.equal(sent[0].text?.body.length, 4096);
+  await dispatch();
+  assert.deepEqual(sent.map(item => item.text?.body.length), [3800, 600]);
   await chat.askWithChips("Choose", [{ label: "A", customId: "private" }]);
   await dispatchOne(db, pilot, cloudApi("3", "v25.0", "test", async () => { throw new Error("timeout"); }));
   await dispatch();
@@ -244,6 +250,6 @@ test("adapter deduplicates effects, limits text, checks the window and quarantin
   await chat.postExit("closed");
   db.prepare("UPDATE wa_contacts SET last_user_ms = ?").run(Date.now() - 86_400_000);
   await dispatchOne(db, pilot, graph);
-  assert.equal(sent.length, 1);
+  assert.equal(sent.length, 2);
   assert.equal(db.prepare("SELECT state FROM wa_outbox WHERE effect_key='exit/one'").get()?.state, "suppressed");
 });

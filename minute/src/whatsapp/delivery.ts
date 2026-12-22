@@ -1,8 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
+import { isFuture } from "./identity.js";
 
 export const day = 86_400_000;
 export const inWindow = (last: number | null, now = Date.now()) =>
-  last !== null && last > 0 && last <= now && now - last < day;
+  last !== null && last > 0 && !isFuture(last, now) && now - last < day;
 
 const triggers = ["preview", "handoff", "merged", "closed", "changes_requested"] as const;
 type Trigger = typeof triggers[number];

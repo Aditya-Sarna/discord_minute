@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { extname, join } from "node:path";
 import { complete, completeJson } from "./llm.js";
 import { looksLikeScratchAsk } from "./scratch.js";
@@ -245,7 +245,8 @@ function walkFiles(root: string, rel = ""): string[] {
     const full = join(root, nextRel);
     let st;
     try {
-      st = statSync(full);
+      // A cloned repo can contain links that point at files on this host. Skip them.
+      st = lstatSync(full);
     } catch {
       continue;
     }

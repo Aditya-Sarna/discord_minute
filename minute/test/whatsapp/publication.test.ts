@@ -44,7 +44,7 @@ async function interrupted(t: TestContext) {
   assert.ok(!Buffer.from(saved!.encrypted as Uint8Array).includes("Blue header"));
   assert.equal(db.prepare("SELECT count(*) AS n FROM wa_revisions").get()?.n, 0);
   db.exec("UPDATE jobs SET status='running' WHERE status='queued'");
-  recoverPreviewJobs(db);
+  recoverPreviewJobs(db, pilot.keys.encryption);
   let builds = 0;
   async function verify() {
     await workOnce(db, pilot, async () => { builds++; return preview; });
@@ -90,14 +90,16 @@ test("a changed remote head stays on hold until a scoped read-only recheck succe
   assert.equal(pilotStatus(db, "ep").holds.publications, 1);
   assert.equal(db.prepare("SELECT status FROM jobs").get()?.status, "failed");
   await dispatch();
-  assert.equal(sent.length, 0);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text!.body, /couldn’t confirm this change on GitHub/);
   assert.throws(() => recheckPublication(db, { ...scope, repoId: "other" }, runId, "admin"), /in scope/);
   draft.head.sha = preview.sha;
   recheckPublication(db, scope, runId, "admin");
   await verify();
   assert.equal(pilotStatus(db, "ep").holds.publications, 0);
   await dispatch();
-  assert.equal(sent.length, 1);
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].image!.caption, /Preview 1/);
 });
 
 test("operator read-back after STOP and START releases a verified draft without reviving delivery", async t => {
@@ -114,7 +116,7 @@ test("operator read-back after STOP and START releases a verified draft without 
   draft.head.sha = preview.sha;
   recheckPublication(db, scope, runId, "admin");
   db.exec("UPDATE jobs SET status='running' WHERE status='queued'");
-  recoverPreviewJobs(db);
+  recoverPreviewJobs(db, pilot.keys.encryption);
   await verify();
   await verify();
   assert.equal(reads.length, 4);

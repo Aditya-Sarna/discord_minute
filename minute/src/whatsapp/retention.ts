@@ -96,7 +96,7 @@ export function pruneRecords(db: DatabaseSync, now = Date.now()) {
       db.prepare("DELETE FROM wa_actions WHERE outbox_id = ?").run(id);
       db.prepare("DELETE FROM wa_outbox WHERE id = ?").run(id);
     }
-    counts.receipts = prune("wa_events", `received_ms <= ? AND decision NOT IN ('stop_review','pending')
+    counts.receipts = prune("wa_events", `received_ms <= ? AND decision NOT IN ('stop_review','identity_review','pending')
       AND job_id IS NULL
       AND NOT EXISTS (SELECT 1 FROM wa_runs WHERE start_event_id = wa_events.id)
       AND NOT EXISTS (SELECT 1 FROM wa_revisions WHERE event_id = wa_events.id)
@@ -108,7 +108,8 @@ export function pruneRecords(db: DatabaseSync, now = Date.now()) {
     prune("wa_grants", `revoked_ms <= ? AND NOT EXISTS (SELECT 1 FROM wa_runs WHERE grant_id = wa_grants.id)
       AND NOT EXISTS (SELECT 1 FROM wa_outbox WHERE grant_id = wa_grants.id)
       AND NOT EXISTS (SELECT 1 FROM wa_media WHERE grant_id = wa_grants.id)`, cutoff);
-    prune("wa_bindings", `revoked_ms <= ? AND NOT EXISTS (SELECT 1 FROM wa_grants WHERE binding_id = wa_bindings.id)`, cutoff);
+    prune("wa_bindings", `revoked_ms <= ? AND NOT EXISTS (SELECT 1 FROM wa_grants WHERE binding_id = wa_bindings.id)
+      AND NOT EXISTS (SELECT 1 FROM wa_identity_reviews WHERE binding_id = wa_bindings.id)`, cutoff);
     return counts;
   });
 }

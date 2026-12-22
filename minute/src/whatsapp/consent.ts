@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { audit, interruptsOptIn } from "./identity.js";
+import { audit, interruptsOptIn, isFuture, noIdentityHold } from "./identity.js";
 import { immediate } from "./schema.js";
 
 type Preference = "allowed" | "stopped";
@@ -16,6 +16,13 @@ export function preferenceFor(text: string): Preference | undefined {
 
 export function hasStopReview(db: DatabaseSync, endpoint: string): boolean {
   return Boolean(db.prepare("SELECT 1 FROM wa_events WHERE endpoint_id = ? AND decision = 'stop_review' LIMIT 1").get(endpoint));
+}
+
+/** Work under review waits for the operator. Only a revocation or an opt-out may cancel it. */
+export function onHold(db: DatabaseSync, endpoint: string, grantId: string): boolean {
+  return hasStopReview(db, endpoint) || !db.prepare(`
+    SELECT 1 FROM wa_grants g JOIN wa_bindings b ON b.id = g.binding_id WHERE g.id = ? AND ${noIdentityHold}
+  `).get(grantId);
 }
 
 type Change = {
@@ -43,6 +50,17 @@ function changeConsent(db: DatabaseSync, change: Change): string {
   }
 
   if (decision === "stopped") {
+    // A historical interruption leaves the latest consent unchanged, so the
+    // ordinary contact update trigger cannot retire earlier media prompts.
+    if (!updated.changes) {
+      db.prepare(`UPDATE wa_media SET state = 'expired', encrypted = NULL, digest = NULL
+        WHERE state IN ('queued','running','confirm') AND grant_id IN (
+          SELECT g.id FROM wa_grants g JOIN wa_bindings b ON b.id = g.binding_id WHERE b.contact_id = ?
+        ) AND event_id IN (SELECT id FROM wa_events WHERE provider_ms <= (
+          SELECT min(effective_ms) FROM wa_consent_events
+          WHERE contact_id = ? AND decision = 'allowed' AND effective_ms > ?
+        ))`).run(contactId, contactId, effectiveMs);
+    }
     db.prepare(`
       UPDATE wa_actions SET expires_ms = 0 WHERE used_event_id IS NULL AND outbox_id IN (
         SELECT o.id FROM wa_outbox o JOIN wa_grants g ON g.id = o.grant_id
@@ -84,15 +102,16 @@ export function inboundConsent(db: DatabaseSync, input: {
     `).run(randomUUID(), endpoint, tag);
   }
   const contact = db.prepare(`
-    SELECT c.id, b.linked_ms, m.id AS member_id FROM wa_contacts c
+    SELECT c.id, c.consent_ms, b.linked_ms, m.id AS member_id FROM wa_contacts c
     LEFT JOIN wa_bindings b ON b.contact_id = c.id AND b.revoked_ms IS NULL
     LEFT JOIN wa_members m ON m.id = b.member_id AND m.disabled_ms IS NULL
     WHERE c.endpoint_id = ? AND c.sender_tag = ?
   `).get(endpoint, tag);
   if (!contact) return "unlinked";
   if (decision === "allowed" && (!contact.member_id || providerMs <= Number(contact.linked_ms) ||
-      providerMs > now || providerMs < now - 24 * 60 * 60_000)) return "invalid_opt_in";
-  const effectiveMs = providerMs > now || providerMs <= 0 ? now : providerMs;
+      isFuture(providerMs, now) || providerMs < now - 24 * 60 * 60_000)) return "invalid_opt_in";
+  // Only an opt-out can reach here with an unusable time. It must not fall behind an opt-in from a faster clock.
+  const effectiveMs = providerMs <= 0 || isFuture(providerMs, now) ? Math.max(now, Number(contact.consent_ms)) : providerMs;
   return changeConsent(db, {
     contactId: String(contact.id), actor: contact.member_id ? String(contact.member_id) : null,
     eventId, decision, effectiveMs, now,
@@ -101,10 +120,12 @@ export function inboundConsent(db: DatabaseSync, input: {
 
 export function operatorStop(db: DatabaseSync, endpoint: string, binding: string, operator: string, now = Date.now()) {
   return immediate(db, () => {
-    const row = db.prepare("SELECT contact_id FROM wa_bindings WHERE id = ? AND endpoint_id = ?").get(binding, endpoint);
+    const row = db.prepare(`SELECT b.contact_id, c.consent_ms FROM wa_bindings b JOIN wa_contacts c ON c.id = b.contact_id
+      WHERE b.id = ? AND b.endpoint_id = ?`).get(binding, endpoint);
     if (!row) throw new Error("Unknown binding for this endpoint");
     return changeConsent(db, {
-      contactId: String(row.contact_id), actor: operator, eventId: null, decision: "stopped", effectiveMs: now, now,
+      contactId: String(row.contact_id), actor: operator, eventId: null, decision: "stopped",
+      effectiveMs: Math.max(now, Number(row.consent_ms)), now,
     });
   });
 }
