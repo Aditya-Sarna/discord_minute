@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { initAuthSchema } from "./auth/auth-schema.js";
 import { dataDir } from "./limits.js";
 
 let db: DatabaseSync | undefined;
@@ -62,6 +63,7 @@ export function openDb(file?: string): DatabaseSync {
       received_at TEXT NOT NULL
     );
   `);
+  initAuthSchema(opened);
   db = opened;
   return opened;
 }
