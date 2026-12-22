@@ -9,7 +9,7 @@ import { revokeRequester } from "../../src/whatsapp/identity.js";
 import { registerWhatsAppWebhook } from "../../src/whatsapp/webhook.js";
 import { cloudApi, dispatchOne } from "../../src/whatsapp/transport.js";
 import { recoverPreviewJobs, workOnce } from "../../src/whatsapp/worker.js";
-import { config, message, scope, sender } from "./fixture.js";
+import { config, message, scope, sender, time } from "./fixture.js";
 import { pilot, reply, setup } from "./preview-fixture.js";
 
 test("preview installation runs the platform npm launcher with the supplied environment", async t => {
@@ -57,6 +57,28 @@ test("a delayed STOP blocks a queued build even when the newer START arrived fir
   await dispatch();
   assert.equal(builds, 1);
   assert.equal(sent.length, 1);
+});
+
+test("unknown and stale quotes get the same private notice without creating an edit", async t => {
+  const { db, deliver, dispatch, sent, makePreview } = await setup(t);
+  await workOnce(db, pilot, async () => makePreview(1));
+  await dispatch();
+  const unknown = reply("missing", "private request", 99);
+  await deliver(unknown, unknown, reply("another", "private request", 98));
+  await dispatch();
+  assert.match(sent[1].text!.body, /unavailable/i);
+  assert.doesNotMatch(sent[1].text!.body, /private|wamid|#10|Blue header|https?:/);
+  assert.equal(db.prepare("SELECT id FROM jobs WHERE type='iterate'").get(), undefined);
+  await deliver(reply("change", "darker"));
+  await workOnce(db, pilot, async () => makePreview(2));
+  await dispatch();
+  assert.match(sent[2].image!.caption, /Preview 2/);
+  await deliver(reply("stale", "lighter"));
+  await dispatch();
+  assert.deepEqual(sent[3].text, sent[1].text);
+  assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE type='iterate'").get()?.n, 1);
+  await deliver(message("stop", "STOP", 10), { ...reply("stopped", "old", 95), timestamp: String(time + 11) });
+  assert.equal(db.prepare("SELECT id FROM wa_outbox WHERE state='pending'").get(), undefined);
 });
 
 test("signed NEW, desktop, mobile, revision, stale quote and undo keep proofs separate", async t => {
