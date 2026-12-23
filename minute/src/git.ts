@@ -38,23 +38,29 @@ async function configureIdentity(dir: string) {
   await repo.addConfig("user.email", "minute[bot]@users.noreply.github.com");
 }
 
+function isCommitRef(ref: string): boolean {
+  return /^[0-9a-f]{7,40}$/i.test(ref);
+}
+
 export async function ensureAskWorkspace(opts: {
   runId: string;
   owner: string;
   repo: string;
   ref?: string;
   pr?: number;
+  repoUrl?: string;
 }): Promise<string> {
   const dir = workspaceDir(opts.runId);
   if (existsSync(join(dir, ".git"))) return dir;
 
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
-  const url = `https://github.com/${opts.owner}/${opts.repo}.git`;
-  const branch = opts.ref && !opts.pr ? opts.ref : undefined;
+  const url = opts.repoUrl ?? `https://github.com/${opts.owner}/${opts.repo}.git`;
+  const tryBranch = opts.ref && !opts.pr && !isCommitRef(opts.ref) ? opts.ref : undefined;
+  let clonedBranch = Boolean(tryBranch);
   let last: unknown;
   const cloneArgs = ["--depth", "1", "--single-branch"];
-  if (branch) cloneArgs.unshift("--branch", branch);
+  if (tryBranch) cloneArgs.unshift("--branch", tryBranch);
 
   for (let i = 0; i < 4; i++) {
     try {
@@ -65,7 +71,8 @@ export async function ensureAskWorkspace(opts: {
       last = err;
       rmSync(dir, { recursive: true, force: true });
       mkdirSync(dir, { recursive: true });
-      if (branch && i === 1) {
+      if (clonedBranch && i === 1) {
+        clonedBranch = false;
         cloneArgs.splice(0, cloneArgs.length, "--depth", "1", "--single-branch");
       }
       await new Promise((r) => setTimeout(r, 600 * (i + 1)));
@@ -77,9 +84,18 @@ export async function ensureAskWorkspace(opts: {
   if (opts.pr) {
     await local.fetch(["origin", `pull/${opts.pr}/head:pr-${opts.pr}`, "--depth", "1"]);
     await local.checkout(`pr-${opts.pr}`);
-  } else if (opts.ref && !branch) {
-    await local.fetch(["origin", opts.ref, "--depth", "1"]);
-    await local.checkout(opts.ref);
+  } else if (opts.ref && !clonedBranch) {
+    try {
+      await local.fetch(["origin", opts.ref, "--depth", "1"]);
+      await local.checkout(opts.ref);
+    } catch {
+      await local.fetch(["--unshallow"]).catch(() => local.fetch(["origin"]));
+      await local.checkout(opts.ref);
+    }
+    const head = (await local.revparse(["HEAD"])).trim();
+    if (isCommitRef(opts.ref) && !head.toLowerCase().startsWith(opts.ref.toLowerCase())) {
+      throw new Error(`Could not check out commit ${opts.ref}`);
+    }
   }
   return dir;
 }
