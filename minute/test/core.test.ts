@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { isAllowedPath, isSafeRepoPath, normalizeRepoPath } from "../src/paths.js";
 import { applyPatchOps, applyUniqueReplace, type PatchOp } from "../src/patch.js";
 import { clampRequest, LIMITS } from "../src/limits.js";
+import { updateAskPathForFollowUp } from "../src/protocol.js";
 import { resetDbForTests, closeDb, getDb } from "../src/db.js";
 import { saveRun, getRun, claimRun, newRunId } from "../src/store.js";
 import { takeToken } from "../src/rate-limit.js";
@@ -759,4 +760,35 @@ test("ask: parse GitHub links, infer kind, rank files", () => {
   assert.equal(looksLikeWhereLive("where would this change live?"), true);
   const shown = snippetFromRepo(dir, "src/queue.ts");
   assert.match(shown || "", /enqueue/);
+});
+
+test("updateAskPathForFollowUp updates run.askGithub.path when follow-up links another file on same branch", () => {
+  const dir = mkdtempSync(join(tmpdir(), "minute-followup-"));
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "src/a.ts"), "export const a = 1;\n");
+  writeFileSync(join(dir, "src/b.ts"), "export const b = 2;\n");
+
+  const run = {
+    id: "run-1",
+    request: "https://github.com/o/r/blob/main/src/a.ts explain",
+    askGithub: {
+      owner: "o",
+      repo: "r",
+      defaultBranch: "main",
+      ref: "main",
+      path: "src/a.ts",
+    },
+  } as Parameters<typeof updateAskPathForFollowUp>[0];
+
+  assert.equal(updateAskPathForFollowUp(run, "explain this"), false);
+  assert.equal(run.askGithub?.path, "src/a.ts");
+
+  assert.equal(
+    updateAskPathForFollowUp(run, "now explain https://github.com/o/r/blob/main/src/b.ts"),
+    true,
+  );
+  assert.equal(run.askGithub?.path, "src/b.ts");
+
+  const ranked = selectRepoFiles(dir, "explain", run.askGithub?.path, 2);
+  assert.equal(ranked[0]?.path, "src/b.ts");
 });
