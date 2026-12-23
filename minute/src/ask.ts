@@ -178,11 +178,24 @@ export function looksLikeWhereLive(text: string): boolean {
   return /\bwhere would\b.*\b(live|go|change|edit|sit)\b/i.test(text) || /\bwhere (?:does|would) this (?:change )?live\b/i.test(text);
 }
 
+function matchRepoFile(files: string[], rel: string): string | undefined {
+  const needle = rel.replace(/^\/+/, "");
+  if (!needle) return undefined;
+  const lowerNeedle = needle.toLowerCase();
+
+  const exact = files.find((f) => f === needle) || files.find((f) => f.toLowerCase() === lowerNeedle);
+  if (exact) return exact;
+
+  const suffixHits = files.filter((f) => f.endsWith(`/${needle}`));
+  if (suffixHits.length === 1) return suffixHits[0];
+  if (suffixHits.length > 1) return undefined;
+
+  const lowerSuffixHits = files.filter((f) => f.toLowerCase().endsWith(`/${lowerNeedle}`));
+  return lowerSuffixHits.length === 1 ? lowerSuffixHits[0] : undefined;
+}
+
 export function snippetFromRepo(root: string, rel: string, max = 1200): string | undefined {
-  const files = walkFiles(root);
-  const hit =
-    files.find((f) => f === rel || f.endsWith(`/${rel}`) || f.endsWith(rel)) ||
-    files.find((f) => f.toLowerCase().endsWith(rel.toLowerCase()));
+  const hit = matchRepoFile(walkFiles(root), rel);
   if (!hit) return undefined;
   let body = "";
   try {
