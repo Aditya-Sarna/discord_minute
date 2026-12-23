@@ -2,14 +2,18 @@ import type { FastifyInstance, FastifyReply } from "fastify";
 import { log } from "../logger.js";
 import {
   DEVICE_COOKIE_NAME,
+  clearCookieOptions,
   deviceCookieOptions,
   SESSION_COOKIE_NAME,
   sessionCookieOptions,
 } from "./device.js";
 import { AuthError, formatAuthError } from "./errors.js";
+import { getOtpChallengeById } from "./challenges.js";
 import { loginWithPassword, verifyLoginOtp } from "./login-flow.js";
+import { confirmAccountDeletion, requestAccountDeletion } from "./delete-account-flow.js";
 import { resendOtpChallenge } from "./otp-resend-flow.js";
 import {
+  deleteAccountRequestSchema,
   loginSchema,
   oauthCallbackSchema,
   oauthProviderSchema,
@@ -75,6 +79,13 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
 
   app.post("/auth/otp/resend", async (req, reply) => {
     const input = parseWithSchema(resendOtpSchema, req.body);
+    const existing = getOtpChallengeById(deps.db, input.challengeId);
+    if (existing?.purpose === "delete") {
+      const { user } = requireSession(deps, req, reply);
+      if (existing.userId !== user.id) {
+        throw new AuthError("OTP_INVALID", "Invalid verification code.");
+      }
+    }
     const challenge = await resendOtpChallenge(deps, input.challengeId, req.id);
     return reply.code(200).send(challenge);
   });
@@ -90,6 +101,23 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
     const result = await verifyLoginOtp(deps, input, req.cookies?.[DEVICE_COOKIE_NAME], req.id);
     setAuthCookies(reply, deps, result);
     return reply.code(200).send({ user: result.user });
+  });
+
+  app.post("/auth/delete/request", async (req, reply) => {
+    const input = parseWithSchema(deleteAccountRequestSchema, req.body);
+    const { user } = requireSession(deps, req, reply);
+    const challenge = await requestAccountDeletion(deps, user.id, input.currentPassword, req.id);
+    return reply.code(200).send(challenge);
+  });
+
+  app.post("/auth/delete/verify", async (req, reply) => {
+    const input = parseWithSchema(verifyOtpSchema, req.body);
+    const { user } = requireSession(deps, req, reply);
+    confirmAccountDeletion(deps, user.id, input.challengeId, input.code, req.id);
+    const options = clearCookieOptions(deps.config);
+    reply.clearCookie(SESSION_COOKIE_NAME, options);
+    reply.clearCookie(DEVICE_COOKIE_NAME, options);
+    return reply.code(200).send({ ok: true });
   });
 
   app.post("/auth/logout", async (req, reply) => {

@@ -8,7 +8,7 @@ export type RenderedEmail = {
 };
 
 /// @brief Renders an OTP verification email with the code on its own line for autofill.
-/// @param purpose Whether the code is for signup verification or login.
+/// @param purpose The operation the OTP authorizes (signup, login, reset, or deletion).
 /// @param code Six-digit verification code.
 /// @param ttlMinutes Code validity duration in minutes.
 /// @return Subject, plain-text body, and HTML body.
@@ -17,11 +17,22 @@ export function renderOtpEmail(
   code: string,
   ttlMinutes: number,
 ): RenderedEmail {
-  const action = purpose === "signup" ? "verify your Minute account" : "sign in to Minute";
+  const action =
+    purpose === "signup"
+      ? "verify your Minute account"
+      : purpose === "login"
+        ? "sign in to Minute"
+        : purpose === "delete"
+          ? "confirm deletion of your Minute account"
+          : "reset your Minute account password";
   const subject =
     purpose === "signup"
       ? "Your Minute signup verification code"
-      : "Your Minute login verification code";
+      : purpose === "login"
+        ? "Your Minute login verification code"
+        : purpose === "delete"
+          ? "Your Minute account deletion verification code"
+          : "Your Minute password reset verification code";
   const textBody = [
     `Use this code to ${action}:`,
     "",
