@@ -106,7 +106,7 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
   app.post("/auth/delete/request", async (req, reply) => {
     const input = parseWithSchema(deleteAccountRequestSchema, req.body);
     const { user } = requireSession(deps, req, reply);
-    const challenge = await requestAccountDeletion(deps, user.id, input.currentPassword, req.id);
+    const challenge = await requestAccountDeletion(deps, user.id, input.currentPassword, req.ip, req.id);
     return reply.code(200).send(challenge);
   });
 
