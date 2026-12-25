@@ -14,7 +14,7 @@ never creates a session until the code is accepted.
 | `POST /auth/otp/resend` | `{ "challengeId": string }` | `200 { "challengeId": string, "expiresAt": number }` | `400 VALIDATION_ERROR`, `OTP_INVALID`, `OTP_EXPIRED`; `409 OTP_CONSUMED`; `429 OTP_ATTEMPTS_EXCEEDED`, `OTP_COOLDOWN`, `OTP_RATE_LIMITED`; `502 EMAIL_SEND_FAILED` |
 | `POST /auth/login` | `{ "identifier": string, "password": string }` where identifier is account email or username | `200 { "challengeId": string }` | `400 VALIDATION_ERROR`; `401 INVALID_CREDENTIALS`; `429 AUTH_RATE_LIMITED`, `OTP_RATE_LIMITED`; `502 EMAIL_SEND_FAILED` |
 | `POST /auth/login/verify` | `{ "challengeId": string, "code": "000000" }` | `200 { "user": { "id": string, "username": string, "email": string } }` and session/device cookies | `400 VALIDATION_ERROR`, `OTP_INVALID`, `OTP_EXPIRED`; `409 OTP_CONSUMED`; `429 OTP_ATTEMPTS_EXCEEDED`; `403 DEVICE_LIMIT_REACHED` |
-| `POST /auth/delete/request` | Session cookie and `{ "currentPassword": string }` | `200 { "challengeId": string, "expiresAt": number }`; sends a fresh deletion-purpose email OTP | `400 VALIDATION_ERROR`; `401 SESSION_REQUIRED`, `INVALID_CREDENTIALS`; `429 OTP_RATE_LIMITED`; `501 NOT_CONFIGURED` for provider-only accounts until OAuth re-authentication exists; `502 EMAIL_SEND_FAILED` |
+| `POST /auth/delete/request` | Session cookie and `{ "currentPassword": string }` | `200 { "challengeId": string, "expiresAt": number }`; sends a fresh deletion-purpose email OTP | `400 VALIDATION_ERROR`; `401 SESSION_REQUIRED`, `INVALID_CREDENTIALS`; `429 AUTH_RATE_LIMITED`, `OTP_RATE_LIMITED`; `501 NOT_CONFIGURED` for provider-only accounts until OAuth re-authentication exists; `502 EMAIL_SEND_FAILED` |
 | `POST /auth/delete/verify` | Session cookie and `{ "challengeId": string, "code": "000000" }` | `200 { "ok": true }`; deletes the account and clears session/device cookies | `400 OTP_INVALID`, `OTP_EXPIRED`; `401 SESSION_REQUIRED`; `409 OTP_CONSUMED`; `429 OTP_ATTEMPTS_EXCEEDED` |
 | `POST /auth/logout` | No body | `200 { "ok": true }`; revokes current session and clears cookies | `200` even when already signed out |
 | `GET /auth/me` | Session cookie | `200 { "user": { "id": string, "username": string, "email": string } }` | `401 SESSION_REQUIRED`, `SESSION_REVOKED`, `SESSION_EXPIRED` |
@@ -31,7 +31,10 @@ and incorrect passwords receive the same `401 INVALID_CREDENTIALS` response.
 ## Account deletion
 
 Password accounts must be signed in and re-enter their current password before
-Minute sends a fresh deletion-purpose OTP to the account email. The deletion OTP
+Minute sends a fresh deletion-purpose OTP to the account email. The re-authentication
+request uses the login limiter's rolling 15-minute budget: five requests per account
+and ten requests per IP. Account and IP keys are namespaced separately from login.
+The deletion OTP
 uses the shared ten-minute TTL and email sender, is stored as a challenge-bound
 HMAC, is single-use, and allows at most three incorrect attempts. Signup and
 login challenge attempt policies are unchanged.
@@ -45,8 +48,8 @@ endpoint also requires the owning session when the challenge purpose is
 On success, one SQLite transaction consumes the challenge and deletes the
 active user. Existing foreign-key cascades remove credentials, sessions, all
 OTP challenges (including reset challenges), and linked OAuth identity rows.
-Account-owned OTP and login rate-limit keys are removed; IP-based rate limits
-are not.
+Account-owned OTP, login, and deletion re-authentication rate-limit keys are
+removed; IP-based rate limits are not.
 
 Google/GitHub provider re-authentication is not implemented yet. Provider-only
 accounts therefore receive `501 NOT_CONFIGURED` from the deletion request until
