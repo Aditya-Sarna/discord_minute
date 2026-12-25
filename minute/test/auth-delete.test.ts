@@ -135,6 +135,42 @@ test("account deletion requires current password and sends a fresh deletion OTP"
   }
 });
 
+test("account deletion password re-authentication is rate limited per account for 15 minutes", async () => {
+  const h = await createHarness();
+  try {
+    const user = h.db
+      .prepare("SELECT id FROM users WHERE email = ?")
+      .get("delete@example.com") as { id: string };
+    const accountDeleteKey = "auth:delete:account:" +
+      createHash("sha256").update(user.id.trim().toLowerCase()).digest("hex");
+
+    // The login policy permits five account attempts in a rolling 15-minute window.
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const failed = await requestDeletion(h, "incorrect-password");
+      assert.equal(failed.statusCode, 401);
+      assert.equal(failed.json().error.code, "INVALID_CREDENTIALS");
+    }
+    assert.equal(
+      (h.db.prepare("SELECT COUNT(*) AS n FROM rate_events WHERE key = ?").get(accountDeleteKey) as { n: number }).n,
+      5,
+      "each re-authentication request should be recorded against the account",
+    );
+
+    const blocked = await requestDeletion(h);
+    assert.equal(blocked.statusCode, 429);
+    assert.equal(blocked.json().error.code, "AUTH_RATE_LIMITED");
+    assert.equal(h.email.sent.length, 1, "a blocked request must not send a deletion OTP");
+
+    // The same account can retry after the rolling window has elapsed.
+    h.advance(15 * MINUTE_MS + 1);
+    const allowed = await requestDeletion(h);
+    assert.equal(allowed.statusCode, 200);
+    assert.equal(h.email.sent.length, 2);
+  } finally {
+    await h.close();
+  }
+});
+
 test("wrong deletion-purpose OTP locks after three attempts without deleting the account", async () => {
   const h = await createHarness();
   try {
@@ -243,10 +279,13 @@ test("successful deletion atomically removes credentials, all sessions, OTPs and
     h.db.prepare(
       "INSERT INTO otp_challenges (id, user_id, purpose, code_hmac, expires_at, attempts, max_attempts, consumed_at, created_at, last_sent_at) VALUES (?, ?, ?, ?, ?, 0, 5, NULL, ?, ?)",
     ).run("old-login-challenge", user.id, "login", "old-login-hmac", h.now() + MINUTE_MS, h.now(), h.now());
-    const accountLoginKey = "auth:login:account:" + createHash("sha256").update(user.id).digest("hex");
+    const accountKeyHash = createHash("sha256").update(user.id.trim().toLowerCase()).digest("hex");
+    const accountLoginKey = "auth:login:account:" + accountKeyHash;
+    const accountDeleteKey = "auth:delete:account:" + accountKeyHash;
     const sharedIpKey = "auth:login:ip:" + createHash("sha256").update("127.0.0.1").digest("hex");
     h.db.prepare("INSERT INTO rate_events (key, ts) VALUES (?, ?)").run("auth:otp:" + user.id, h.now());
     h.db.prepare("INSERT INTO rate_events (key, ts) VALUES (?, ?)").run(accountLoginKey, h.now());
+    h.db.prepare("INSERT INTO rate_events (key, ts) VALUES (?, ?)").run(accountDeleteKey, h.now());
     h.db.prepare("INSERT INTO rate_events (key, ts) VALUES (?, ?)").run(sharedIpKey, h.now());
 
     // A reset-purpose OTP must not work for deletion.
@@ -278,9 +317,9 @@ test("successful deletion atomically removes credentials, all sessions, OTPs and
       "the deleted username must be released",
     );
     assert.equal(
-      (h.db.prepare("SELECT COUNT(*) AS n FROM rate_events WHERE key IN (?, ?)").get("auth:otp:" + user.id, accountLoginKey) as { n: number }).n,
+      (h.db.prepare("SELECT COUNT(*) AS n FROM rate_events WHERE key IN (?, ?, ?)").get("auth:otp:" + user.id, accountLoginKey, accountDeleteKey) as { n: number }).n,
       0,
-      "account-owned OTP/login rate limits must be removed",
+      "account-owned OTP/login/deletion rate limits must be removed",
     );
     assert.equal(
       (h.db.prepare("SELECT COUNT(*) AS n FROM rate_events WHERE key = ?").get(sharedIpKey) as { n: number }).n,
