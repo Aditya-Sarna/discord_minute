@@ -9,6 +9,7 @@ import {
 import { issueOtpChallenge } from "./otp-flow.js";
 import { verifyOtpCodeHmac, otpRateLimitKey } from "./otp.js";
 import { verifyPassword } from "./password.js";
+import { consumeAuthRequest } from "./request-limits.js";
 import { withDbTransaction } from "./tx.js";
 import { findLoginCandidateByIdentifier, findUserById } from "./users.js";
 import type { AuthDeps, ChallengeIssued } from "./types.js";
@@ -19,6 +20,7 @@ const DELETE_OTP_MAX_ATTEMPTS = 3;
 /// @param deps Injected authentication dependencies.
 /// @param userId Authenticated account identifier.
 /// @param currentPassword Current plaintext password supplied for re-authentication.
+/// @param ip Request IP address, used for the IP-level request limit.
 /// @param requestId Request correlation identifier for structured logs.
 /// @return New deletion challenge id and expiry timestamp.
 /// @throws AuthError when the session/account is invalid, password is wrong, or email delivery fails.
@@ -27,6 +29,7 @@ export async function requestAccountDeletion(
   deps: AuthDeps,
   userId: string,
   currentPassword: string,
+  ip: string,
   requestId: string,
 ): Promise<ChallengeIssued> {
   const user = findUserById(deps.db, userId);
@@ -39,6 +42,13 @@ export async function requestAccountDeletion(
     throw new AuthError(
       "NOT_CONFIGURED",
       "Password re-authentication is unavailable for this account. Provider re-authentication is not available yet.",
+    );
+  }
+
+  if (!consumeAuthRequest(deps.db, "delete", ip, deps.now(), userId)) {
+    throw new AuthError(
+      "AUTH_RATE_LIMITED",
+      "Too many account deletion re-authentication attempts. Try again later.",
     );
   }
 
@@ -135,14 +145,18 @@ export function confirmAccountDeletion(
       throw new AuthError("SESSION_REQUIRED", "Account is no longer available.");
     }
 
-    // rate_events has no user foreign key. Clear only this account's OTP and login
-    // rate-limit keys; do not remove IP-based limits shared with other accounts.
-    const loginAccountKey = createHash("sha256")
+    // rate_events has no user foreign key. Clear only this account's OTP, login,
+    // and deletion re-authentication keys; preserve IP limits shared with others.
+    const accountKeyHash = createHash("sha256")
       .update(userId.trim().toLowerCase())
       .digest("hex");
     deps.db
-      .prepare("DELETE FROM rate_events WHERE key IN (?, ?)")
-      .run(otpRateLimitKey(userId), "auth:login:account:" + loginAccountKey);
+      .prepare("DELETE FROM rate_events WHERE key IN (?, ?, ?)")
+      .run(
+        otpRateLimitKey(userId),
+        "auth:login:account:" + accountKeyHash,
+        "auth:delete:account:" + accountKeyHash,
+      );
   });
 
   log.info(
