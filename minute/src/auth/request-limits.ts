@@ -8,7 +8,7 @@ const LOGIN_MAX = 10;
 const SIGNUP_MAX = 10;
 
 /// @brief Authentication request limit categories stored in rate_events.
-export type AuthRequestKind = "login" | "signup";
+export type AuthRequestKind = "login" | "signup" | "delete";
 
 /// @brief Records an authentication request unless its source has exceeded its limit.
 /// @param db Open SQLite connection containing rate_events.
@@ -23,10 +23,13 @@ export function consumeAuthRequest(
   now: number,
   accountIdentifier?: string,
 ): boolean {
-  const windowMs = kind === "login" ? LOGIN_WINDOW_MS : SIGNUP_WINDOW_MS;
-  const maxRequests = kind === "login" ? LOGIN_MAX : SIGNUP_MAX;
+  const isLoginLike = kind === "login" || kind === "delete";
+  const windowMs = isLoginLike ? LOGIN_WINDOW_MS : SIGNUP_WINDOW_MS;
+  const maxRequests = isLoginLike ? LOGIN_MAX : SIGNUP_MAX;
   const keys = [`auth:${kind}:ip:${createHash("sha256").update(ip).digest("hex")}`];
-  if (kind === "login" && accountIdentifier) keys.push(`auth:login:account:${createHash("sha256").update(accountIdentifier.trim().toLowerCase()).digest("hex")}`);
+  if (isLoginLike && accountIdentifier) {
+    keys.push(`auth:${kind}:account:${createHash("sha256").update(accountIdentifier.trim().toLowerCase()).digest("hex")}`);
+  }
   const cutoff = now - windowMs;
 
   return withDbTransaction(db, () => {
