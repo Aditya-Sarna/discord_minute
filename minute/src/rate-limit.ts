@@ -3,8 +3,7 @@ import { LIMITS } from "./limits.js";
 
 const HOUR = 60 * 60 * 1000;
 
-export function takeToken(key: string, maxPerHour: number): boolean {
-  const db = getDb();
+export function takeToken(key: string, maxPerHour: number, db = getDb()): boolean {
   const now = Date.now();
   const cutoff = now - HOUR;
   db.prepare("DELETE FROM rate_events WHERE ts < ?").run(cutoff);

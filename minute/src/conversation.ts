@@ -87,7 +87,7 @@ export function handleSignedAction(opts: { customId: string; userId: string }): 
   const parsed = parseButton(opts.customId);
   if (!parsed) return "That control expired. Reply in the thread instead.";
   const run = getRun(parsed.runId);
-  if (!run) return "That Minute is gone.";
+  if (!run || run.surface === "whatsapp") return "That Minute is gone.";
   const admin = isAdmin(run.surface, opts.userId);
   const allowed = canActOnRun({ userId: opts.userId, requesterId: run.requesterId, isAdmin: admin });
 

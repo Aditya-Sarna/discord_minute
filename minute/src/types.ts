@@ -1,4 +1,4 @@
-export type Surface = "slack" | "discord";
+export type Surface = "slack" | "discord" | "whatsapp";
 
 export type RunStatus =
   | "classifying"
