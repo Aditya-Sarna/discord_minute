@@ -405,6 +405,14 @@ export async function mergedFromGithub(run: Run, chat: ChatAdapter): Promise<voi
   await pruneWorkspace(current.id);
 }
 
+export function updateAskPathForFollowUp(run: Run, text: string): boolean {
+  if (!run.askGithub) return false;
+  const explicit = parseGithubUrl(text);
+  if (!explicit || explicit.path === run.askGithub.path) return false;
+  run.askGithub = { ...run.askGithub, path: explicit.path };
+  return true;
+}
+
 async function executeAsk(run: Run, chat: ChatAdapter, text: string) {
   const fromText = parseGithubUrl(text) || parseGithubUrl(run.originalAsk || run.request);
   const prev = run.askGithub;
@@ -441,6 +449,8 @@ async function executeAsk(run: Run, chat: ChatAdapter, text: string) {
       ref: fromText?.ref || meta.defaultBranch,
       pr: fromText?.pr,
     });
+    saveRun(run);
+  } else if (updateAskPathForFollowUp(run, text)) {
     saveRun(run);
   }
 
