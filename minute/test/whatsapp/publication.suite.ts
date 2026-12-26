@@ -3,6 +3,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { recoverPreviewJobs, recheckPublication, workOnce } from "../../src/whatsapp/worker.js";
+import { pilotStatus } from "../../src/whatsapp/status.js";
 import { pilot, reply, setup } from "./preview-fixture.js";
 import { message, scope } from "./fixture.js";
 
@@ -86,7 +87,7 @@ test("a changed remote head stays on hold until a scoped read-only recheck succe
     db.exec("UPDATE jobs SET available_at = 0 WHERE status = 'queued'");
     await verify();
   }
-  assert.equal(db.prepare("SELECT count(*) n FROM wa_publications WHERE state='unknown'").get()?.n, 1);
+  assert.equal(pilotStatus(db, "ep").holds.publications, 1);
   assert.equal(db.prepare("SELECT status FROM jobs").get()?.status, "failed");
   await dispatch();
   assert.equal(sent.length, 1);
@@ -95,7 +96,7 @@ test("a changed remote head stays on hold until a scoped read-only recheck succe
   draft.head.sha = preview.sha;
   recheckPublication(db, scope, runId, "admin");
   await verify();
-  assert.equal(db.prepare("SELECT count(*) n FROM wa_publications WHERE state='unknown'").get()?.n, 0);
+  assert.equal(pilotStatus(db, "ep").holds.publications, 0);
   await dispatch();
   assert.equal(sent.length, 2);
   assert.match(sent[1].image!.caption, /Preview 1/);

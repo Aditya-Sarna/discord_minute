@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { finishReview } from "../../src/whatsapp/consent.js";
 import { handoffOnce } from "../../src/whatsapp/handoff.js";
+import { processMedia } from "../../src/whatsapp/media.js";
 import { dispatchOne } from "../../src/whatsapp/transport.js";
 import { workOnce } from "../../src/whatsapp/worker.js";
 import { message } from "./fixture.js";
@@ -80,6 +81,22 @@ for (const [kind, notice] of Object.entries(notices)) {
     await handoffOnce(db, pilot, connect);
     assert.equal(comments.length, 1);
     assert.equal(db.prepare("SELECT handoff FROM wa_approvals").get()?.handoff, "done");
+  });
+
+  test(`a ${kind} hold during extraction keeps the attachment queued`, async t => {
+    const { db, deliver } = await setup(t, { WHATSAPP_MEDIA_ENABLED: "true" });
+    await deliver({ ...message("voice", "", 5), type: "audio",
+      audio: { id: "123", mime_type: "audio/ogg", sha256: "a".repeat(64) } });
+    let reads = 0;
+    const extract = async () => { if (!reads++) await deliver(notice); return "make the footer green"; };
+    const state = () => db.prepare("SELECT state FROM wa_media").get()?.state;
+    await processMedia(db, pilot, extract);
+    await processMedia(db, pilot, extract);
+    assert.equal(state(), "queued");
+    assert.equal(reads, 1);
+    review(db);
+    await processMedia(db, pilot, extract);
+    assert.equal(state(), "confirm");
   });
 }
 

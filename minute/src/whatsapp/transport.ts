@@ -100,6 +100,11 @@ export function cloudApi(phone: string, version: string, token: string, request:
 
 // A version can change while the list waits in the outbox. Drop just the stale rows.
 function liveControls(db: DatabaseSync, id: string, controls: Controls, key: string): Controls | undefined {
+  const isDraft = (token: string) => /^(?:media|request)\./.test(token);
+  const draft = (token: string) => Boolean(db.prepare(`SELECT 1 FROM wa_media m JOIN wa_outbox o ON o.id = m.prompt_id
+    WHERE o.id = ? AND m.digest = ? AND m.state = 'confirm' AND m.expires_ms > ? AND o.grant_id = m.grant_id`)
+    .get(id, actionDigest(token), Date.now()));
+  if ("button" in controls && isDraft(controls.button.id)) return draft(controls.button.id) ? controls : undefined;
   const live = db.prepare(`
     SELECT a.action FROM wa_actions a JOIN wa_outbox o ON o.id = a.outbox_id
     JOIN wa_runs r ON r.run_id = a.run_id AND r.grant_id = o.grant_id
@@ -111,7 +116,7 @@ function liveControls(db: DatabaseSync, id: string, controls: Controls, key: str
   `);
   const action = (token: string) => live.get(id, actionDigest(token), Date.now())?.action;
   if ("rows" in controls) {
-    const rows = controls.rows.filter(row => action(row.id) === "select");
+    const rows = controls.rows.filter(row => isDraft(row.id) ? draft(row.id) : action(row.id) === "select");
     return rows.length ? { rows } : undefined;
   }
   const kind = action(controls.button.id);

@@ -60,23 +60,49 @@ function confirm(db: DatabaseSync, input: Reply, owner: Owner, source: string, a
   return { decision: "confirmation" };
 }
 
-function choose(db: DatabaseSync, input: Reply, grantId: string, memberId: string,
-  choices: Candidate[], feedback: string, page: number, now: number) {
+/** Hold typed text for one confirmation. It shares the encrypted, expiring record used for extracted files. */
+function saveDraft(db: DatabaseSync, input: Reply, grantId: string, prompt: string, id: string, text: string, expires: number) {
+  db.prepare(`
+    INSERT INTO wa_media(event_id, grant_id, encrypted, expires_ms, state, prompt_id, digest)
+    VALUES (?, ?, ?, ?, 'confirm', ?, ?)
+  `).run(input.receiptId, grantId, seal(["extracted", input.receiptId, grantId], JSON.stringify({ text }), input.encryption),
+    expires, prompt, actionDigest(id));
+}
+
+/** Another request is open but cannot take this message, so ask before starting separate work. */
+function offerNew(db: DatabaseSync, input: Reply, grantId: string, memberId: string, text: string, now: number) {
   if (!promptAllowed(db, memberId)) return { decision: "rate_limited" };
-  const rows = choices.slice(0, 10).map(choice => ({
+  const id = "request." + token();
+  const prompt = queueContent(db, input.encryption, { grantId, effectKey: `select/${input.receiptId}` as const }, {
+    text: `Start this as a new request?\n“${summary(text, 300)}”\n\nTo change an existing request instead, reply to its latest preview. Expires in 15 minutes.`,
+    controls: { button: { id, title: "Start request" } },
+  });
+  saveDraft(db, input, grantId, prompt, id, text, now + lifetime);
+  return { decision: "new_request_prompt" };
+}
+
+function choose(db: DatabaseSync, input: Reply, grantId: string, memberId: string,
+  choices: Candidate[], feedback: string, page: number, now: number, startable: boolean) {
+  if (!promptAllowed(db, memberId)) return { decision: "rate_limited" };
+  // WhatsApp lists hold ten rows. Leave one for starting a separate request.
+  const shown = choices.slice(0, startable ? 9 : 10);
+  const rows = shown.map(choice => ({
     id: token(), title: `#${choice.number} · v${choice.revision}`, description: summary(choice.summary, 72) || "Preview",
   }));
   const instruction = feedback === "RESEND" ? "Choose a preview to see it again." :
     `Which request is this for?\n“${summary(feedback, 300)}”`;
-  const next = choices.length > 10 ? ` Send REQUESTS ${page + 1} to browse more previews.` : "";
+  const next = choices.length > shown.length ?
+    ` Send REQUESTS${startable ? "" : " " + (page + 1)} to browse more previews.` : "";
+  const fresh = { id: "request." + token(), title: "Start a new request", description: summary(feedback, 72) };
   const prompt = queueContent(db, input.encryption, { grantId, effectKey: `select/${input.receiptId}` as const }, {
     text: `${instruction}\nYou can also reply to an image directly. This list expires in 15 minutes.${next}`,
-    controls: { rows },
+    controls: { rows: startable ? [...rows, fresh] : rows },
   });
   const expires = now + lifetime;
   db.prepare("INSERT INTO wa_selections(outbox_id, encrypted, expires_ms) VALUES (?, ?, ?)")
     .run(prompt, seal(["selection", prompt, grantId], feedback, input.encryption), expires);
-  rows.forEach((row, index) => saveAction(db, row.id, prompt, "select", choices[index], expires));
+  rows.forEach((row, index) => saveAction(db, row.id, prompt, "select", shown[index], expires));
+  if (startable) saveDraft(db, input, grantId, prompt, fresh.id, feedback, expires);
   return { decision: "selection" };
 }
 
@@ -223,6 +249,8 @@ function applyControl(db: DatabaseSync, input: Reply, grantId: string, now: numb
     WHERE digest = ? AND used_event_id IS NULL AND expires_ms > ?`).run(input.receiptId, hash, now);
   if (!consumed.changes) return { decision: "invalid_action" };
   db.prepare("UPDATE wa_actions SET expires_ms = 0 WHERE outbox_id = ? AND used_event_id IS NULL").run(prompt);
+  db.prepare("UPDATE wa_media SET state = 'expired', encrypted = NULL, digest = NULL WHERE prompt_id = ? AND state = 'confirm'")
+    .run(prompt);
   if (choice.action === "select") {
     const text = unseal(["selection", prompt, grantId], choice.encrypted as Uint8Array, input.encryption);
     db.prepare("DELETE FROM wa_selections WHERE outbox_id = ?").run(prompt);
@@ -345,10 +373,10 @@ export function routeReply(db: DatabaseSync, input: Reply, now = Date.now()): Re
     return owner && ready(db, owner) ? [{ ...candidate, owner, summary: owner.run.lastSummary ?? "" }] : [];
   });
   if (!choices.length) {
-    return { decision: resend ? "no_preview" : "unseen_preview" };
+    return startable ? offerNew(db, input, grantId, memberId, text, now) : { decision: resend ? "no_preview" : "unseen_preview" };
   }
   if (!browse && kind !== "approve" && live?.n === 1 && choices.length === 1 && providerMs >= choices[0].sent) {
     return feedback(db, input, choices[0].owner, text);
   }
-  return choose(db, input, grantId, memberId, choices, browse || kind === "approve" ? "RESEND" : text, page, now);
+  return choose(db, input, grantId, memberId, choices, browse || kind === "approve" ? "RESEND" : text, page, now, startable);
 }

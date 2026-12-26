@@ -99,8 +99,19 @@ test("version 1 upgrades keep opt-outs and prevent old opt-ins from reversing th
   await enroll();
   db.exec(`
     DROP TABLE wa_publications;
+    DROP INDEX wa_revision_event;
+    ALTER TABLE wa_revisions DROP COLUMN event_id;
+    DROP INDEX wa_closed_runs;
+    DROP INDEX wa_proof_keys;
+    DROP INDEX wa_action_sources;
+    DROP INDEX wa_messages_age;
+    ALTER TABLE wa_runs DROP COLUMN scrubbed_ms;
     DROP TABLE wa_consent_events;
     DROP INDEX wa_pending_stops;
+    DROP TRIGGER wa_media_revoked;
+    DROP TRIGGER wa_media_changed;
+    DROP TRIGGER wa_media_stopped;
+    DROP TABLE wa_media;
     DROP TABLE wa_outcomes;
     DROP TABLE wa_github_receipts;
     ALTER TABLE wa_runs DROP COLUMN check_after_ms;

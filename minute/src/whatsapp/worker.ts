@@ -244,8 +244,9 @@ export async function workOnce(db: DatabaseSync, pilot: Pilot, build = buildPrev
     }
     const revision = work.revision + 1;
     db.prepare("DELETE FROM wa_publications WHERE job_id = ?").run(work.id);
-    db.prepare("INSERT INTO wa_revisions (run_id, revision, commit_sha, proof_key, created_ms) VALUES (?, ?, ?, ?, ?)")
-      .run(work.runId, revision, preview.sha, preview.key, Date.now());
+    db.prepare(`INSERT INTO wa_revisions (run_id, revision, commit_sha, proof_key, created_ms, event_id)
+      VALUES (?, ?, ?, ?, ?, (SELECT id FROM wa_events WHERE job_id = ?))`)
+      .run(work.runId, revision, preview.sha, preview.key, Date.now(), work.id);
     run.status = authorization.deliver ? "proof" : "exited";
     run.prNumber = preview.number;
     run.prUrl = preview.url;

@@ -5,6 +5,7 @@ import { day, inWindow, templatesFrom } from "../../src/whatsapp/delivery.js";
 import { cloudApi, dispatchOne } from "../../src/whatsapp/transport.js";
 import { clockSkewMs } from "../../src/whatsapp/identity.js";
 import { workOnce } from "../../src/whatsapp/worker.js";
+import { pilotStatus } from "../../src/whatsapp/status.js";
 import { change, message, time } from "./fixture.js";
 import { pilot, reply, setup } from "./preview-fixture.js";
 
@@ -166,6 +167,11 @@ test("expired preview sends only a verified static template, which cannot approv
   assert.equal(calls.length, 2);
   assert.match(calls[0], /\/2\/message_templates\?name=preview_notice/);
   assert.equal(db.prepare("SELECT mode FROM wa_outbox WHERE state='accepted'").get()?.mode, "template");
+  const report = pilotStatus(db, "ep").messagesCreatedLast24h;
+  assert.equal(report.acceptedTemplates, 1);
+  assert.equal(report.confirmedTemplates, 0);
+  db.exec("UPDATE wa_outbox SET delivery='delivered' WHERE mode='template'");
+  assert.equal(pilotStatus(db, "ep").messagesCreatedLast24h.confirmedTemplates, 1);
   await deliver(reply("approval", "approve", 9), reply("edit", "darker", 9), reply("again", "RESEND", 9));
   assert.equal(db.prepare("SELECT count(*) n FROM wa_actions").get()?.n, 0);
   assert.equal(db.prepare("SELECT count(*) n FROM jobs").get()?.n, 1);

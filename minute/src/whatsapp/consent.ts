@@ -50,6 +50,17 @@ function changeConsent(db: DatabaseSync, change: Change): string {
   }
 
   if (decision === "stopped") {
+    // A historical interruption leaves the latest consent unchanged, so the
+    // ordinary contact update trigger cannot retire earlier media prompts.
+    if (!updated.changes) {
+      db.prepare(`UPDATE wa_media SET state = 'expired', encrypted = NULL, digest = NULL
+        WHERE state IN ('queued','running','confirm') AND grant_id IN (
+          SELECT g.id FROM wa_grants g JOIN wa_bindings b ON b.id = g.binding_id WHERE b.contact_id = ?
+        ) AND event_id IN (SELECT id FROM wa_events WHERE provider_ms <= (
+          SELECT min(effective_ms) FROM wa_consent_events
+          WHERE contact_id = ? AND decision = 'allowed' AND effective_ms > ?
+        ))`).run(contactId, contactId, effectiveMs);
+    }
     db.prepare(`
       UPDATE wa_actions SET expires_ms = 0 WHERE used_event_id IS NULL AND outbox_id IN (
         SELECT o.id FROM wa_outbox o JOIN wa_grants g ON g.id = o.grant_id

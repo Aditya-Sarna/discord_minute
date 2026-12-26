@@ -6,6 +6,7 @@ import { test, type TestContext } from "node:test";
 import { day } from "../../src/whatsapp/delivery.js";
 import { handoffOnce, recoverHandoffs } from "../../src/whatsapp/handoff.js";
 import { checkOutcome } from "../../src/whatsapp/outcomes.js";
+import { pruneRecords } from "../../src/whatsapp/retention.js";
 import { grantRequester, issueInvitation, revokeRequester } from "../../src/whatsapp/identity.js";
 import { dispatchOne } from "../../src/whatsapp/transport.js";
 import { workOnce } from "../../src/whatsapp/worker.js";
@@ -153,6 +154,14 @@ test("only a signed, matching GitHub callback wakes a check, then one verified o
   await dispatch();
   assert.equal(sent.length, 4);
   assert.match(sent[3].text!.body, /Engineering merged/);
+  const now = Date.now();
+  assert.equal(pruneRecords(db, now + day).scrubbed, 1);
+  assert.equal(pruneRecords(db, now + 31 * day).purged, 1);
+  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+  assert.equal(db.prepare("SELECT 1 FROM wa_github_receipts").get(), undefined);
+  assert.equal(db.prepare("SELECT 1 FROM wa_approvals").get(), undefined);
+  assert.equal(db.prepare("SELECT 1 FROM wa_outcomes").get(), undefined);
+  assert.equal(db.prepare("SELECT 1 FROM jobs").get(), undefined);
 });
 
 test("polling handles changes requested after STOP without sending a notification", async t => {
@@ -297,6 +306,8 @@ for (const reason of ["closed window", "failed receipt"]) {
     assert.equal(db.prepare("SELECT 1 FROM jobs WHERE type='iterate'").get(), undefined);
     assert.equal(db.prepare("SELECT 1 FROM wa_actions WHERE action='approve'").get(), undefined);
     assert.equal(db.prepare("SELECT source_id FROM wa_actions WHERE action='select'").get()?.source_id, null);
+    await dispatch();
+    assert.equal(sent[count++].interactive!.action.buttons[0].reply.title, "Start request");
     await dispatch();
     assert.match(sent[count++].text!.body, /Send REQUESTS to see your previews/);
     await dispatch();
@@ -539,11 +550,12 @@ test("ambiguous feedback stays encrypted until a single request is selected, wit
   const prompt = sent[2].interactive!;
   assert.equal(prompt.type, "list");
   const rows = prompt.action.sections[0].rows;
-  assert.deepEqual(rows.map(row => row.title), ["#11 · v1", "#10 · v1"]);
+  assert.deepEqual(rows.map(row => row.title), ["#11 · v1", "#10 · v1", "Start a new request"]);
   assert.equal(db.prepare("SELECT count(*) n FROM wa_outbox WHERE run_id IS NULL").get()?.n, 1);
   await deliver(tap("wrong", rows[1].id, 2, "list"), tap("pick", rows[1].id, 3, "list"),
-    tap("sibling", rows[0].id, 3, "list"), tap("reuse", rows[1].id, 3, "list"));
+    tap("sibling", rows[0].id, 3, "list"), tap("fresh", rows[2].id, 3, "list"), tap("reuse", rows[1].id, 3, "list"));
   assert.equal(db.prepare("SELECT count(*) n FROM jobs WHERE type='start'").get()?.n, 2);
+  assert.equal(db.prepare("SELECT 1 FROM wa_media WHERE encrypted IS NOT NULL").get(), undefined);
   const edits = db.prepare("SELECT run_id,payload FROM jobs WHERE type='iterate'").all();
   assert.equal(edits.length, 1);
   assert.equal(edits[0].run_id, runId);
@@ -704,4 +716,57 @@ test("greetings, commands and reactions never start a request", async t => {
   assert.deepEqual(starts(db), []);
   await deliver(message("off", "STOP", 4), message("late", "make the header blue", 5));
   assert.deepEqual(starts(db), []);
+});
+
+test("a plain message during a build asks once before starting separate work", async t => {
+  const { db, deliver, dispatch, sent } = await setup(t);
+  // The first request is queued but has no preview, so this could be either feedback or new work.
+  await deliver(message("next", "make the footer green", 6));
+  assert.equal(starts(db).length, 1);
+  const draft = db.prepare("SELECT encrypted FROM wa_media").get();
+  assert.ok(draft?.encrypted instanceof Uint8Array && !Buffer.from(draft.encrypted).includes("footer"));
+  await dispatch();
+  assert.match(sent[0].interactive!.body.text, /new request\?\n“make the footer green”/);
+  const { id, title } = sent[0].interactive!.action.buttons[0].reply;
+  assert.equal(title, "Start request");
+  await deliver(tap("wrong", id, 9));
+  assert.equal(starts(db).length, 1);
+  await deliver(tap("ok", id, 1), tap("again", id, 1));
+  assert.deepEqual(starts(db), ["paint the header blue", "make the footer green"]);
+  assert.equal(db.prepare("SELECT encrypted FROM wa_media").get()?.encrypted, null);
+});
+
+test("an opt-out cancels an unconfirmed new request", async t => {
+  const { db, deliver, dispatch, sent } = await setup(t);
+  await deliver(message("next", "make the footer green", 6));
+  await dispatch();
+  const { id } = sent[0].interactive!.action.buttons[0].reply;
+  await deliver(message("off", "STOP", 7), message("on", "START", 8), { ...tap("ok", id, 1), timestamp: String(time + 9) });
+  assert.equal(starts(db).length, 1);
+});
+
+test("choosing a new request from the list leaves the existing previews unchanged", async t => {
+  const { db, deliver, dispatch, sent } = await two(t);
+  await deliver(message("bare", "make the footer green", 6));
+  await dispatch();
+  const rows = sent[2].interactive!.action.sections[0].rows;
+  await deliver(tap("fresh", rows[2].id, 3, "list"), tap("late", rows[0].id, 3, "list"));
+  assert.deepEqual(starts(db), ["paint the header blue", "green button", "make the footer green"]);
+  assert.equal(db.prepare("SELECT 1 FROM jobs WHERE type='iterate'").get(), undefined);
+  assert.equal(db.prepare("SELECT 1 FROM wa_selections").get(), undefined);
+});
+
+test("a full request list keeps a row for new work within WhatsApp's ten-row limit", async t => {
+  const { db, deliver, dispatch, sent, makePreview } = await setup(t);
+  await deliver(...Array.from({ length: 9 }, (_, i) => message("n" + i, `NEW change ${i}`, 4)));
+  for (let i = 0; i < 10; i++) {
+    await workOnce(db, pilot, async () => ({ ...makePreview(i), number: 20 + i }));
+    await dispatch();
+  }
+  await deliver(message("bare", "make the footer green", 6));
+  await dispatch();
+  const { action, body } = sent[10].interactive!;
+  assert.equal(action.sections[0].rows.length, 10);
+  assert.equal(action.sections[0].rows[9].title, "Start a new request");
+  assert.match(body.text, /Send REQUESTS to browse/);
 });

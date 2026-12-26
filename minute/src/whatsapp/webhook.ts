@@ -10,6 +10,7 @@ import { acceptReceipt, startRequest } from "./events.js";
 import { explain, routeReply } from "./routing.js";
 import { deliveryStatus } from "./outbox.js";
 import { recordGithubCallback } from "./outcomes.js";
+import { confirmMedia, queueMedia } from "./media.js";
 import { audit, endpointId, holdIdentityChange, identityKeys, isFuture, receiptHorizonMs, redeemInvitation, senderTag, type Destination, type IdentityKeys } from "./identity.js";
 
 const route = "/webhooks/whatsapp";
@@ -17,6 +18,7 @@ const maxBodyBytes = 3 * 1024 * 1024;
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
 type Settings = {
+  media: boolean;
   destination: Destination;
   keys: IdentityKeys;
   playground?: { playgroundId: string; repoId: string };
@@ -127,13 +129,18 @@ function handleMessage(db: DatabaseSync, settings: Settings, message: Message, c
         }).safeParse(message.context);
         if (!quote.success) return { decision: "unsupported" };
         const quoted = quote.data.id;
+        if (settings.media && attachment) return queueMedia(db, { ...input, quoted }, message.type, attachment, now);
         if (body) return routeReply(db, { ...input, quoted }, now);
         const kind = list ? "list" : "button";
         const id = list ?? button;
         if (message.type !== "interactive" || !id || (list && button) ||
             (message.interactive?.type && message.interactive.type !== kind + "_reply")) return { decision: "unsupported" };
+        if (id.startsWith("request.") || (settings.media && kind === "button" && id.startsWith("media."))) {
+          return confirmMedia(db, { ...input, quoted }, id, now);
+        }
         return routeReply(db, { ...input, quoted, control: { kind, id } }, now);
       }
+      if (settings.media && attachment) return queueMedia(db, input, message.type, attachment, now);
       if (!body) return { decision: "unsupported" };
       const request = body.match(/^new\s+([\s\S]+)$/i);
       if (!request) return routeReply(db, input, now);
@@ -202,7 +209,7 @@ export function webhookSettings(env: NodeJS.ProcessEnv) {
   if (!secret || !verifyToken || secret === verifyToken || !Object.values(destination).every(id => /^\d+$/.test(id))) {
     throw new Error("Configure distinct WhatsApp webhook secrets and valid app, WABA and phone number IDs");
   }
-  const settings: Settings = { destination, keys: identityKeys(env) };
+  const settings: Settings = { destination, keys: identityKeys(env), media: env.WHATSAPP_MEDIA_ENABLED === "true" };
   const playgroundId = env.WHATSAPP_PLAYGROUND_ID?.trim();
   const repoId = env.WHATSAPP_REPO_ID?.trim();
   // Leaving both blank only records messages and opt-outs. Anything else must name one usable project.

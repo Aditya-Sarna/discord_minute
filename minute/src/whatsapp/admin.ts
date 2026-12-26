@@ -2,9 +2,13 @@ import "dotenv/config";
 import { randomUUID } from "node:crypto";
 import { userInfo } from "node:os";
 import { checkRepository } from "./repository.js";
-import { recheckPublication } from "./worker.js";
 import { loadConfig } from "../config.js";
 import { closeDb, openDb } from "../db.js";
+import { dataDir } from "../limits.js";
+import { expireMedia } from "./media.js";
+import { pruneFiles, pruneRecords } from "./retention.js";
+import { pilotStatus } from "./status.js";
+import { recheckPublication } from "./worker.js";
 import {
   audit, disableMember, endpointId, grantRequester, identityKeys, issueInvitation,
   revokeRequester, unlinkSender,
@@ -18,9 +22,10 @@ async function main() {
     throw new Error("WhatsApp operator account required");
   }
   const [command, argument, extra] = process.argv.slice(2);
-  const commands = ["init", "invite", "binding", "grant", "revoke", "unlink", "disable", "prune", "stop", "holds", "reviewed", "recheck"];
-  if (!commands.includes(command) || extra || (["init", "prune", "holds"].includes(command) === Boolean(argument))) {
-    throw new Error("Usage: whatsapp-admin init | invite <directory subject> | binding <member ID> | grant <binding ID> | revoke <grant ID> | unlink <binding ID> | disable <member ID> | prune | stop <binding ID> | holds | reviewed <event ID> | recheck <run ID>");
+  const commands = ["init", "invite", "binding", "grant", "revoke", "unlink", "disable", "prune", "stop", "holds",
+    "reviewed", "status", "recheck"];
+  if (!commands.includes(command) || extra || (["init", "prune", "holds", "status"].includes(command) === Boolean(argument))) {
+    throw new Error("Usage: whatsapp-admin init | invite <directory subject> | binding <member ID> | grant <binding ID> | revoke <grant ID> | unlink <binding ID> | disable <member ID> | prune | stop <binding ID> | holds | reviewed <event ID> | status | recheck <run ID>");
   }
   if (command === "invite" && !process.stdout.isTTY) throw new Error("Run invitations from a private interactive terminal");
 
@@ -37,6 +42,9 @@ async function main() {
   // Off-platform opt-outs must work even when the project configuration is unavailable.
   if (currentEndpoint) {
     switch (command) {
+      case "status":
+        console.log(JSON.stringify(pilotStatus(db, currentEndpoint), null, 2));
+        return;
       case "stop":
         console.log(operatorStop(db, currentEndpoint, argument, operator));
         return;
@@ -110,16 +118,10 @@ async function main() {
       recheckPublication(db, scope, argument, operator);
       console.log("Queued a read-only draft check");
       break;
-    case "prune": {
-      const day = 24 * 60 * 60_000;
-      const now = Date.now();
-      immediate(db, () => {
-        db.prepare("DELETE FROM wa_invites WHERE coalesce(used_ms, void_ms, expires_ms) < ?").run(now - day);
-        db.prepare("DELETE FROM wa_audit WHERE at_ms < ?").run(now - 90 * day);
-      });
-      console.log("Expired invitations and old audit entries removed");
+    case "prune":
+      expireMedia(db);
+      console.log({ ...pruneRecords(db), ...await pruneFiles(db, dataDir()) });
       break;
-    }
   }
 }
 

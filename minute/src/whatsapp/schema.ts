@@ -253,6 +253,61 @@ const outcomeSchema = `
   );
 `;
 
+const mediaSchema = `
+  CREATE TABLE wa_media (
+    event_id TEXT PRIMARY KEY NOT NULL REFERENCES wa_events(id),
+    grant_id TEXT NOT NULL REFERENCES wa_grants(id),
+    run_id TEXT,
+    run_version INTEGER,
+    encrypted BLOB,
+    expires_ms INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('queued','running','confirm','used','failed','expired')),
+    prompt_id TEXT UNIQUE REFERENCES wa_outbox(id),
+    digest BLOB UNIQUE,
+    confirmed_event_id TEXT UNIQUE REFERENCES wa_events(id),
+    FOREIGN KEY (run_id, grant_id) REFERENCES wa_runs(run_id, grant_id)
+  );
+  CREATE INDEX wa_media_due ON wa_media(state, expires_ms);
+  CREATE TRIGGER wa_media_changed AFTER UPDATE OF version ON wa_runs
+  WHEN NEW.version <> OLD.version
+  BEGIN
+    UPDATE wa_media SET state = 'expired', encrypted = NULL, digest = NULL
+      WHERE run_id = NEW.run_id AND state IN ('queued','running','confirm');
+  END;
+  CREATE TRIGGER wa_media_stopped AFTER UPDATE OF consent ON wa_contacts
+  WHEN NEW.consent <> 'allowed'
+  BEGIN
+    UPDATE wa_media SET state = 'expired', encrypted = NULL, digest = NULL
+    WHERE grant_id IN (SELECT g.id FROM wa_grants g JOIN wa_bindings b ON b.id = g.binding_id
+      WHERE b.contact_id = NEW.id) AND state IN ('queued','running','confirm');
+  END;
+  CREATE TRIGGER wa_media_revoked AFTER UPDATE OF revoked_ms ON wa_grants
+  WHEN NEW.revoked_ms IS NOT NULL
+  BEGIN
+    UPDATE wa_media SET state = 'expired', encrypted = NULL, digest = NULL
+      WHERE grant_id = NEW.id AND state IN ('queued','running','confirm');
+  END;
+`;
+
+const lifecycleSchema = `
+  ALTER TABLE wa_runs ADD COLUMN scrubbed_ms INTEGER;
+  ALTER TABLE wa_revisions ADD COLUMN event_id TEXT REFERENCES wa_events(id);
+  CREATE UNIQUE INDEX wa_revision_event ON wa_revisions(event_id);
+  CREATE INDEX wa_closed_runs ON wa_runs(closed_ms, scrubbed_ms);
+  CREATE INDEX wa_proof_keys ON wa_revisions(proof_key);
+  CREATE INDEX wa_action_sources ON wa_actions(source_id);
+  CREATE INDEX wa_messages_age ON wa_outbox(updated_ms) WHERE run_id IS NULL;
+  CREATE TABLE IF NOT EXISTS wa_publications (
+    job_id TEXT PRIMARY KEY NOT NULL REFERENCES jobs(id),
+    run_id TEXT NOT NULL UNIQUE REFERENCES wa_runs(run_id),
+    proof_key TEXT NOT NULL UNIQUE,
+    commit_sha TEXT NOT NULL,
+    encrypted BLOB NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('checking','unknown')),
+    created_ms INTEGER NOT NULL
+  );
+`;
+
 export function immediate<T>(db: DatabaseSync, action: () => T): T {
   db.exec("BEGIN IMMEDIATE");
   try {
@@ -269,7 +324,8 @@ export function migrateWhatsApp(db: DatabaseSync): void {
   immediate(db, () => {
     db.exec("CREATE TABLE IF NOT EXISTS wa_schema_versions (version INTEGER PRIMARY KEY, applied_ms INTEGER NOT NULL)");
     const versions = db.prepare("SELECT version FROM wa_schema_versions ORDER BY version").all();
-    const migrations = [schema, consentSchema, payloadSchema, routingSchema, deliverySchema, outcomeSchema];
+    const migrations = [schema, consentSchema, payloadSchema, routingSchema, deliverySchema, outcomeSchema, mediaSchema,
+      lifecycleSchema];
     if (versions.length > migrations.length || versions.some((row, i) => row.version !== i + 1)) {
       throw new Error("Unsupported WhatsApp schema version");
     }
@@ -278,22 +334,11 @@ export function migrateWhatsApp(db: DatabaseSync): void {
       event_id TEXT PRIMARY KEY NOT NULL REFERENCES wa_events(id),
       binding_id TEXT REFERENCES wa_bindings(id)
     )`);
+    if (versions.length === migrations.length) return;
     for (let i = versions.length; i < migrations.length; i++) {
       db.exec(migrations[i]);
       db.prepare("INSERT INTO wa_schema_versions VALUES (?, ?)").run(i + 1, Date.now());
     }
-    // Allow upgrades from installations already running this schema version.
-    db.exec(`
-  CREATE TABLE IF NOT EXISTS wa_publications (
-    job_id TEXT PRIMARY KEY NOT NULL REFERENCES jobs(id),
-    run_id TEXT NOT NULL UNIQUE REFERENCES wa_runs(run_id),
-    proof_key TEXT NOT NULL UNIQUE,
-    commit_sha TEXT NOT NULL,
-    encrypted BLOB NOT NULL,
-    state TEXT NOT NULL CHECK(state IN ('checking','unknown')),
-    created_ms INTEGER NOT NULL
-  );
-    `);
-    if (versions.length !== migrations.length && db.prepare("PRAGMA foreign_key_check").get()) throw new Error("WhatsApp migration failed foreign key check");
+    if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("WhatsApp migration failed foreign key check");
   });
 }
