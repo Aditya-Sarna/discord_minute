@@ -3,8 +3,10 @@ import type { DatabaseSync } from "node:sqlite";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { loadConfig } from "../config.js";
+import { registerPilot } from "./runtime.js";
 import { inboundConsent, preferenceFor } from "./consent.js";
 import { acceptReceipt, startRequest } from "./events.js";
+import { routeReply } from "./routing.js";
 import { deliveryStatus } from "./outbox.js";
 import { audit, endpointId, holdIdentityChange, identityKeys, isFuture, receiptHorizonMs, redeemInvitation, senderTag, type Destination, type IdentityKeys } from "./identity.js";
 
@@ -112,7 +114,14 @@ function handleMessage(db: DatabaseSync, settings: Settings, message: Message, c
       scope: { ...playground, endpointId: endpoint }, sender, lookupKey: keys.lookup,
       providerMs, receiptId: receipt.id, encryption: keys.encryption, text: body ?? "",
     };
-    if (message.context != null || !body) return { decision: "unsupported" };
+    if (!body) return { decision: "unsupported" };
+    if (message.context != null) {
+      const quote = z.object({
+        id: z.string(), forwarded: z.literal(false).optional(), frequently_forwarded: z.literal(false).optional(),
+      }).safeParse(message.context);
+      if (!quote.success) return { decision: "unsupported" };
+      return routeReply(db, { ...input, quoted: quote.data.id }, now);
+    }
     const request = body.match(/^new\s+([\s\S]+)$/i);
     if (!request) return { decision: "unsupported" };
     return startRequest(db, { ...input, text: request[1] }, now);
@@ -183,6 +192,7 @@ export function registerWhatsAppWebhook(app: FastifyInstance, db: DatabaseSync, 
     const matches = loadConfig().playgrounds.filter(p => p.id === playgroundId);
     if (matches.length === 1 && matches[0].allow.paths.some(path => path.trim())) {
       settings.playground = { playgroundId, repoId };
+      registerPilot(app, db, { destination, keys: settings.keys, playground: matches[0], repoId }, env);
     }
   }
 

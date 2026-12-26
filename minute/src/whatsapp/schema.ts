@@ -262,11 +262,22 @@ export function migrateWhatsApp(db: DatabaseSync): void {
       event_id TEXT PRIMARY KEY NOT NULL REFERENCES wa_events(id),
       binding_id TEXT REFERENCES wa_bindings(id)
     )`);
-    if (versions.length === migrations.length) return;
     for (let i = versions.length; i < migrations.length; i++) {
       db.exec(migrations[i]);
       db.prepare("INSERT INTO wa_schema_versions VALUES (?, ?)").run(i + 1, Date.now());
     }
-    if (db.prepare("PRAGMA foreign_key_check").get()) throw new Error("WhatsApp migration failed foreign key check");
+    // Allow upgrades from installations already running this schema version.
+    db.exec(`
+  CREATE TABLE IF NOT EXISTS wa_publications (
+    job_id TEXT PRIMARY KEY NOT NULL REFERENCES jobs(id),
+    run_id TEXT NOT NULL UNIQUE REFERENCES wa_runs(run_id),
+    proof_key TEXT NOT NULL UNIQUE,
+    commit_sha TEXT NOT NULL,
+    encrypted BLOB NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('checking','unknown')),
+    created_ms INTEGER NOT NULL
+  );
+    `);
+    if (versions.length !== migrations.length && db.prepare("PRAGMA foreign_key_check").get()) throw new Error("WhatsApp migration failed foreign key check");
   });
 }

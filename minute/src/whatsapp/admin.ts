@@ -2,6 +2,7 @@ import "dotenv/config";
 import { randomUUID } from "node:crypto";
 import { userInfo } from "node:os";
 import { checkRepository } from "./repository.js";
+import { recheckPublication } from "./worker.js";
 import { loadConfig } from "../config.js";
 import { closeDb, openDb } from "../db.js";
 import {
@@ -17,9 +18,9 @@ async function main() {
     throw new Error("WhatsApp operator account required");
   }
   const [command, argument, extra] = process.argv.slice(2);
-  const commands = ["init", "invite", "binding", "grant", "revoke", "unlink", "disable", "prune", "stop", "holds", "reviewed"];
+  const commands = ["init", "invite", "binding", "grant", "revoke", "unlink", "disable", "prune", "stop", "holds", "reviewed", "recheck"];
   if (!commands.includes(command) || extra || (["init", "prune", "holds"].includes(command) === Boolean(argument))) {
-    throw new Error("Usage: whatsapp-admin init | invite <directory subject> | binding <member ID> | grant <binding ID> | revoke <grant ID> | unlink <binding ID> | disable <member ID> | prune | stop <binding ID> | holds | reviewed <event ID>");
+    throw new Error("Usage: whatsapp-admin init | invite <directory subject> | binding <member ID> | grant <binding ID> | revoke <grant ID> | unlink <binding ID> | disable <member ID> | prune | stop <binding ID> | holds | reviewed <event ID> | recheck <run ID>");
   }
   if (command === "invite" && !process.stdout.isTTY) throw new Error("Run invitations from a private interactive terminal");
 
@@ -43,6 +44,10 @@ async function main() {
         console.table(db.prepare(`SELECT e.id, e.received_ms, e.decision, h.binding_id FROM wa_events e
           LEFT JOIN wa_identity_reviews h ON h.event_id = e.id
           WHERE e.endpoint_id = ? AND e.decision IN ('stop_review', 'identity_review')`)
+          .all(currentEndpoint));
+        console.table(db.prepare(`SELECT p.run_id, p.commit_sha, p.created_ms FROM wa_publications p
+          JOIN wa_runs r ON r.run_id = p.run_id JOIN wa_grants g ON g.id = r.grant_id
+          JOIN wa_bindings b ON b.id = g.binding_id WHERE b.endpoint_id = ? AND p.state = 'unknown'`)
           .all(currentEndpoint));
         return;
       case "reviewed":
@@ -100,6 +105,10 @@ async function main() {
       break;
     case "disable":
       console.log(disableMember(db, argument, operator) ? "Disabled" : "No active member");
+      break;
+    case "recheck":
+      recheckPublication(db, scope, argument, operator);
+      console.log("Queued a read-only draft check");
       break;
     case "prune": {
       const day = 24 * 60 * 60_000;

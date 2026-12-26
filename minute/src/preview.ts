@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { cp, mkdir, rm } from "node:fs/promises";
@@ -74,16 +74,16 @@ export function previewDir(workspaceDir: string, playground: Playground): string
   return workspaceDir;
 }
 
-function previewProcessEnv(): NodeJS.ProcessEnv {
-  const env = { ...process.env };
+function previewProcessEnv(source = process.env): NodeJS.ProcessEnv {
+  const env = { ...source };
   for (const name of Object.keys(env)) {
     if (name.toUpperCase().startsWith("WHATSAPP_")) delete env[name];
   }
   return env;
 }
 
-function previewStartEnv(port: string): NodeJS.ProcessEnv {
-  const env = previewProcessEnv();
+function previewStartEnv(port: string, childEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env = previewProcessEnv(childEnv);
   delete env.CI;
   if (env.PLAYWRIGHT_BROWSERS_PATH?.includes("cursor-sandbox-cache")) {
     delete env.PLAYWRIGHT_BROWSERS_PATH;
@@ -214,15 +214,22 @@ function lockfileHash(dir: string): string | undefined {
   return undefined;
 }
 
-async function runNpmInstall(cwd: string, timeoutMs: number): Promise<void> {
+async function runNpmInstall(cwd: string, timeoutMs: number, childEnv?: NodeJS.ProcessEnv): Promise<void> {
   await new Promise<void>((resolve, reject) => {
-    const env: NodeJS.ProcessEnv = { ...previewProcessEnv(), NODE_ENV: "development", npm_config_legacy_peer_deps: "true" };
+    const env: NodeJS.ProcessEnv = { ...previewProcessEnv(childEnv), NODE_ENV: "development", npm_config_legacy_peer_deps: "true" };
     delete env.CI;
-    const child = spawn("npm", ["install", "--no-audit", "--no-fund", "--legacy-peer-deps"], {
+    // Windows installs npm as a command script. Only fixed arguments go through the shell.
+    const windows = process.platform === "win32";
+    const args = ["install", "--no-audit", "--no-fund", "--legacy-peer-deps"];
+    const child = spawn(windows ? "npm " + args.join(" ") : "npm", windows ? [] : args, {
       cwd,
       env,
+      shell: windows,
+      windowsHide: true,
+      detached: !windows,
       stdio: ["ignore", "pipe", "pipe"],
     });
+    livePreviews.add(child);
     let err = "";
     child.stdout?.on("data", (b) => log.info({ npm: String(b).slice(0, 160).trim() }, "npm install"));
     child.stderr?.on("data", (b) => {
@@ -231,14 +238,16 @@ async function runNpmInstall(cwd: string, timeoutMs: number): Promise<void> {
       log.info({ npmErr: s.slice(0, 160).trim() }, "npm install");
     });
     const timer = setTimeout(() => {
-      child.kill("SIGTERM");
+      killTree(child);
       reject(new Error("npm install timed out"));
     }, timeoutMs);
     child.on("error", (e) => {
+      livePreviews.delete(child);
       clearTimeout(timer);
       reject(e);
     });
     child.on("exit", (code) => {
+      livePreviews.delete(child);
       clearTimeout(timer);
       if (code === 0) resolve();
       else reject(new Error(`npm install failed: ${err.replace(/\s+/g, " ").slice(-240)}`));
@@ -246,7 +255,7 @@ async function runNpmInstall(cwd: string, timeoutMs: number): Promise<void> {
   });
 }
 
-export async function installDeps(dir: string, playground: Playground, onStatus?: StatusFn): Promise<void> {
+export async function installDeps(dir: string, playground: Playground, onStatus?: StatusFn, childEnv?: NodeJS.ProcessEnv): Promise<void> {
   if (!playground.preview.install) return;
   const cwd = previewDir(dir, playground);
   if (!existsSync(join(cwd, "package.json"))) return;
@@ -266,7 +275,7 @@ export async function installDeps(dir: string, playground: Playground, onStatus?
 
   await onStatus?.("Installing packages for the photo…");
   const timeout = (playground.preview.installTimeoutSeconds || 240) * 1000;
-  await runNpmInstall(cwd, timeout);
+  await runNpmInstall(cwd, timeout, childEnv);
   if (cache && existsSync(destModules)) {
     await mkdir(dirname(cache), { recursive: true });
     await rm(cache, { recursive: true, force: true });
@@ -289,7 +298,20 @@ function photoSkipReason(message: string): string {
 }
 
 function killTree(child: ChildProcess) {
-  livePreviews.delete(child);
+  const tracked = livePreviews.delete(child);
+  if (child.pid && process.platform === "win32") {
+    // Windows shells spawn a separate server. Stop both before releasing the workspace.
+    if (!tracked || child.exitCode !== null || child.signalCode !== null) return;
+    const taskkill = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
+    const result = spawnSync(taskkill, ["/PID", String(child.pid), "/T", "/F"], {
+      windowsHide: true, stdio: "ignore", timeout: 5_000,
+    });
+    if (result.status !== 0) child.kill();
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+    child.unref();
+    return;
+  }
   if (!child.pid) return;
   try {
     process.kill(-child.pid, "SIGTERM");
@@ -326,6 +348,7 @@ export async function captureAfter(opts: {
   runId: string;
   playground: Playground;
   workspaceDir: string;
+  childEnv?: NodeJS.ProcessEnv;
   route: string;
   onStatus?: StatusFn;
 }): Promise<{ path?: string; phonePath?: string; skippedReason?: string }> {
@@ -336,24 +359,25 @@ export async function captureAfter(opts: {
   try {
     if (command) {
       const cwd = previewDir(opts.workspaceDir, opts.playground);
-      await installDeps(opts.workspaceDir, opts.playground, opts.onStatus);
+      await installDeps(opts.workspaceDir, opts.playground, opts.onStatus, opts.childEnv);
       const port = await allocatePort();
       const listen = previewListenUrl(url || `http://127.0.0.1:${port}`, port);
       await opts.onStatus?.("Starting the app…");
       child = spawn(command, {
         cwd,
         shell: true,
-        detached: true,
+        detached: process.platform !== "win32",
+        windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
-        env: previewStartEnv(String(port)),
+        env: previewStartEnv(String(port), opts.childEnv),
       });
       livePreviews.add(child);
       let died: Error | undefined;
       child.stdout?.on("data", (b) => log.info({ preview: String(b).slice(0, 240).trim() }, "preview"));
       child.stderr?.on("data", (b) => log.info({ previewErr: String(b).slice(0, 240).trim() }, "preview"));
       child.on("exit", (code, signal) => {
-        livePreviews.delete(child!);
-        if (code && code !== 0) {
+        const unexpected = livePreviews.delete(child!);
+        if (unexpected && code && code !== 0) {
           died = new Error(`preview process exited ${code}${signal ? ` (${signal})` : ""}`);
           log.warn({ code, signal, port }, "preview process exited");
         }

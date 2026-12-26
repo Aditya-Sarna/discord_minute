@@ -71,6 +71,7 @@ test("version 1 upgrades keep opt-outs and prevent old opt-ins from reversing th
   const { db, deliver, enroll } = fixture(t);
   await enroll();
   db.exec(`
+    DROP TABLE wa_publications;
     DROP TABLE wa_consent_events;
     DROP INDEX wa_pending_stops;
     DROP TABLE wa_notifications;
