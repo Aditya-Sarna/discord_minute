@@ -15,6 +15,7 @@ import {
   findSessionByTokenHash,
   type AuthSession,
 } from "./sessions.js";
+import { recordSuccessfulSignin } from "./inactivity-store.js";
 import { revokeSessionByTokenHash, touchSessionLastSeen } from "./session-writes.js";
 import type { AuthDeps, AuthenticatedResult } from "./types.js";
 import type { AuthUser } from "./users.js";
@@ -69,6 +70,10 @@ export async function createAuthenticatedSession(
         "session eviction notice failed",
       );
     }
+  }
+  const signin = recordSuccessfulSignin(deps.db, user.id, now);
+  if (signin.reactivated) {
+    log.info({ event: "auth.inactive.reactivated", requestId, userId: user.id }, "inactive account kept");
   }
   log.info({ event: "auth.session.created", requestId, userId: user.id }, "session created");
   return {

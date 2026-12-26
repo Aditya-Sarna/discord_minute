@@ -176,3 +176,75 @@ per account.
 - Show the notice: “Your Minute account email will later be used to sign you in
   to Slack and Discord and to link your existing channels. Nothing is linked
   yet, and your current Slack and Discord access is unchanged.”
+
+## Inactive accounts: deactivation, one warning, deletion
+
+Accounts that stop signing in are cleaned up automatically. This backend-only
+lifecycle needs no frontend work, but the sign-in screens should know that a
+deactivated account can still sign in normally.
+
+### Timeline
+
+1. **Deactivation.** An active (email-verified) account with no successful
+   sign-in for one calendar year is deactivated. The year counts from the last
+   successful sign-in, or from account creation if the user never signed in.
+   All of the user's sessions are ended. The username, hashed password and any
+   linked Google or GitHub identity are kept. Unverified `pending` accounts are
+   not affected.
+2. **One warning.** A deactivated account gets exactly one email to its
+   verified address. It says the account will be deleted unless the user signs
+   in within two weeks and gives the exact deadline. Replying to the email does
+   not keep the account. It never contains a password, code or link, and no
+   second warning or reminder is ever sent.
+3. **Grace period.** The 14 days count from the moment the warning email was
+   successfully sent.
+4. **Kept.** A successful sign-in inside the 14 days keeps the account: the
+   inactivity state is cleared and the username stays with the user.
+5. **Deleted.** If there is no successful sign-in after 14 days, the account is
+   permanently deleted automatically, with no password or verification code
+   asked. The record, hashed password, linked Google/GitHub identities,
+   sessions, unused login codes and unused reset codes are removed and the
+   username is released. Signing in later with the same Google or GitHub
+   account creates a new account.
+
+### What counts as a successful sign-in
+
+Only a sign-in that finishes the whole flow, including the verified 6-digit
+code, counts. Failed logins, wrong passwords, unused or expired codes, password
+reset requests and replying to the warning email do not.
+
+### How the warning is protected from being sent twice
+
+For each user the job first **reserves** them in the database, then sends the
+email, and marks the warning as **sent** only after the send succeeds. If the
+send fails, the reservation is cleared and a later run retries. The deadline is
+stored from the successful send. A reservation left unfinished (for example
+after a crash) is logged as `auth.inactive.warning_stale` and is never resent
+automatically. Such a user is not deleted because no deadline was stored.
+
+### Running the job
+
+The auth plugin starts a timer when the server is ready and runs one catch-up
+pass immediately. Each pass deactivates, warns and deletes, in that order, and
+is safe to repeat. Settings (see `.env.example`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AUTH_INACTIVITY_JOB_ENABLED` | `true` | Turn the job on or off |
+| `AUTH_INACTIVITY_JOB_INTERVAL_HOURS` | `24` | Hours between passes |
+| `AUTH_INACTIVITY_MAX_EMAILS_PER_RUN` | `100` | Warning emails per pass (protects the email quota) |
+| `AUTH_INACTIVITY_RESERVATION_STALE_MINUTES` | `30` | Age after which an unfinished reservation is reported |
+
+Log events (no passwords, codes or email addresses are logged):
+`auth.inactive.deactivated`, `auth.inactive.warning_sent`,
+`auth.inactive.warning_failed`, `auth.inactive.warning_stale`,
+`auth.inactive.reactivated`, `auth.inactive.deleted`, `auth.inactive.pass_done`.
+
+### Database
+
+New nullable columns on `users`: `last_successful_signin_at`,
+`deactivated_at`, `inactivity_warning_reserved_at`,
+`inactivity_warning_sent_at`, `deletion_due_at`. They are added automatically
+on start; existing users get `last_successful_signin_at` from their latest
+session. A deactivated account keeps `status = 'active'` and is identified by
+`deactivated_at`.

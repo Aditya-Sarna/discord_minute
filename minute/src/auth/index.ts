@@ -8,6 +8,7 @@ import { BrevoEmailSender } from "./email/brevo.js";
 import { ConsoleEmailSender } from "./email/console.js";
 import { InMemoryEmailSender } from "./email/memory.js";
 import type { EmailSender } from "./email/types.js";
+import { startInactivityJob, type InactivityJob } from "./inactivity-job.js";
 import { registerAuthRoutes } from "./routes.js";
 import type { AuthDeps } from "./types.js";
 
@@ -52,4 +53,15 @@ export async function authPlugin(
 
   await app.register(cookie);
   registerAuthRoutes(app, deps);
+
+  if (config.inactivityJobEnabled) {
+    let job: InactivityJob | undefined;
+    app.addHook("onReady", async () => {
+      job = startInactivityJob(deps);
+      void job.runOnce();
+    });
+    app.addHook("onClose", async () => {
+      await job?.stop();
+    });
+  }
 }
