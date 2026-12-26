@@ -107,8 +107,10 @@ test("signed NEW, desktop, mobile, revision, stale quote and undo keep proofs se
   });
   assert.deepEqual(observed, ["darker", "1".repeat(40)]);
   await dispatch();
-  assert.match(sent[2].image!.caption, /Preview 2/);
-  await deliver(reply("old", "red"), reply("undo", "undo", 3));
+  assert.match(sent[2].text!.body, /Still working on that request/);
+  await dispatch();
+  assert.match(sent[3].image!.caption, /Preview 2/);
+  await deliver(reply("old", "red"), reply("undo", "undo", 4));
   assert.equal(db.prepare("SELECT decision FROM wa_events WHERE wamid='wamid.old'").get()?.decision, "stale_preview");
   await workOnce(db, pilot, async input => {
     observed = [input.text, input.previousSha];
@@ -185,11 +187,14 @@ test("changed preview bytes are never uploaded, recovery text accepts a delibera
   await dispatch();
   assert.equal(uploads.length, 0);
   assert.match(sent[0].text!.body, /RESEND/);
+  const before = sent.length;
   await deliver(reply("blocked", "change it"), reply("again", "RESEND"));
   assert.equal(db.prepare("SELECT count(*) n FROM jobs").get()?.n, 1);
   writeFileSync(path, Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.from("after.png1")]));
   await dispatch();
-  assert.equal(sent[1].image?.id, "123");
+  assert.match(sent[before].text!.body, /Send REQUESTS to see your previews/);
+  await dispatch();
+  assert.equal(sent[before + 1].image?.id, "123");
 });
 
 test("STOP between upload and message dispatch blocks the send", async t => {

@@ -8,6 +8,7 @@ import { hasStopReview, onHold } from "./consent.js";
 import { authorizeRun, ownedRun } from "./events.js";
 import { audit, endpointId, noIdentityHold, seal, unseal, type Scope } from "./identity.js";
 import { buildPreview, failureText, publishedPreview, type Candidate, type Preview, type Refusal } from "./preview.js";
+import { answerQuestion } from "./question.js";
 import { immediate } from "./schema.js";
 
 type Work = {
@@ -17,7 +18,8 @@ type Work = {
   recheck: number;
 };
 
-function pick(db: DatabaseSync, pilot: Pilot) {
+/** Questions have their own lane, so an answer never waits behind a build. */
+function pick(db: DatabaseSync, pilot: Pilot, questions = false) {
   const endpoint = endpointId(db, pilot.destination);
   if (!endpoint || hasStopReview(db, endpoint)) return;
   return immediate(db, () => {
@@ -29,12 +31,14 @@ function pick(db: DatabaseSync, pilot: Pilot) {
       FROM jobs j JOIN wa_runs r ON r.active_job_id = j.id AND r.run_id = j.run_id
       JOIN wa_events e ON e.job_id = j.id AND e.kind = 'inbound'
       JOIN wa_grants g ON g.id = r.grant_id JOIN wa_bindings b ON b.id = g.binding_id
+      JOIN runs s ON s.id = r.run_id
       LEFT JOIN wa_revisions v ON v.run_id = r.run_id AND v.revision = r.revision
       LEFT JOIN wa_publications p ON p.job_id = j.id AND p.run_id = r.run_id
       WHERE j.status = 'queued' AND j.type IN ('start','iterate') AND j.available_at <= ?
         AND e.endpoint_id = ? AND g.playground_id = ? AND r.repo_id = ? AND ${noIdentityHold}
+        AND (CASE WHEN json_valid(s.data) THEN json_extract(s.data, '$.kind') END IS 'ask') = ?
       ORDER BY j.created_at, j.rowid LIMIT 1
-    `).get(Date.now(), endpoint, pilot.playground.id, pilot.repoId) as Work | undefined;
+    `).get(Date.now(), endpoint, pilot.playground.id, pilot.repoId, Number(questions)) as Work | undefined;
     if (!work) return;
     db.prepare("UPDATE jobs SET status = 'running', attempts = attempts + 1 WHERE id = ?").run(work.id);
     return work;
@@ -256,5 +260,43 @@ export async function workOnce(db: DatabaseSync, pilot: Pilot, build = buildPrev
     }
     const chat = whatsappAdapter(db, pilot.keys.encryption, { ...target, revision, effectKey: `${revision}/desktop` });
     void chat.postProof(preview.proof, run);
+  });
+}
+
+/** Answer one question about the granted repository. It never edits, pushes or opens a pull request. */
+export async function answerOnce(db: DatabaseSync, pilot: Pilot, answer = answerQuestion) {
+  const work = pick(db, pilot, true);
+  if (!work) return;
+  const chat = whatsappAdapter(db, pilot.keys.encryption, { runId: work.runId, grantId: work.grantId, effectKey: work.id });
+  let text = "";
+  let timeout: NodeJS.Timeout | undefined;
+  try {
+    const run = authorized(db, pilot, work)?.run;
+    if (!run) throw new Error("Inactive WhatsApp job");
+    await chat.postOrUpdateStatus("Reading the project…");
+    text = await Promise.race([
+      answer(pilot, run.request, () => {
+        if (!authorized(db, pilot, work)) throw new Error("Expired WhatsApp job");
+      }),
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error("WhatsApp answer timeout")), LIMITS.jobTimeoutMs);
+      }),
+    ]);
+  } catch {
+    // The requester gets a fixed message. Clone and model errors can hold private data.
+  } finally {
+    clearTimeout(timeout);
+  }
+  immediate(db, () => {
+    const run = authorized(db, pilot, work)?.run;
+    if (!run) {
+      if (!requeueHeld(db, pilot, work)) abandon(db, work, "inactive");
+      return;
+    }
+    run.status = "exited";
+    run.exitReason = text ? "answered" : "answer_failed";
+    release(db, work, run, 0, text ? undefined : "answer_failed");
+    if (text) void chat.postAnswer(text, { footer: "_Reply to this message to ask more about the project._" });
+    else void chat.postRefuse("I couldn’t answer that. Try a tighter question.");
   });
 }

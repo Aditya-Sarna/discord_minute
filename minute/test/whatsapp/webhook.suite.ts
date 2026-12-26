@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import Fastify from "fastify";
 import { closeDb, openDb } from "../../src/db.js";
+import { log } from "../../src/logger.js";
+import { pilot } from "./preview-fixture.js";
 import { change, config, fixture, message, path, payload, scope, sender, signature, time } from "./fixture.js";
 import { finishReview, operatorStop } from "../../src/whatsapp/consent.js";
 import { grantRequester, issueInvitation, revokeRequester, unlinkSender } from "../../src/whatsapp/identity.js";
 import { claimMessage, queueMessage, recordSendResult } from "../../src/whatsapp/outbox.js";
+import { grantsMismatch } from "../../src/whatsapp/runtime.js";
 import { migrateWhatsApp } from "../../src/whatsapp/schema.js";
 import { registerWhatsAppWebhook } from "../../src/whatsapp/webhook.js";
 
@@ -67,6 +70,30 @@ test("absent secrets disable the route and incomplete configuration fails closed
   assert.equal((await app.inject(path)).statusCode, 404);
 });
 
+test("a wrong playground or repository stops startup instead of ignoring requests", async t => {
+  const { db, enroll } = fixture(t);
+  const start = (env: NodeJS.ProcessEnv) => registerWhatsAppWebhook(Fastify(), db, { ...config, ...env });
+  assert.throws(() => start({ WHATSAPP_PLAYGROUND_ID: "typo" }), /WHATSAPP_PLAYGROUND_ID must match/);
+  for (const env of [{ WHATSAPP_REPO_ID: "owner/repo" }, { WHATSAPP_REPO_ID: "" }, { WHATSAPP_PLAYGROUND_ID: "" }]) {
+    assert.throws(() => start(env), /Set both/);
+  }
+  const warn = t.mock.method(log, "warn", () => {});
+  start({ WHATSAPP_PLAYGROUND_ID: "", WHATSAPP_REPO_ID: "" }); // Recording opt-outs alone stays possible.
+  assert.match(String(warn.mock.calls[0].arguments[0]), /requests are off/);
+  assert.equal(grantsMismatch(db, { ...pilot, repoId: "5" }), false); // Nobody is enrolled yet.
+  await enroll();
+  assert.equal(grantsMismatch(db, pilot), false);
+  const error = t.mock.method(log, "error", () => {});
+  for (const repo of ["4", "5"]) {
+    const app = Fastify();
+    registerWhatsAppWebhook(app, db, { ...config, WHATSAPP_REPO_ID: repo });
+    await app.ready();
+    await app.close();
+    assert.equal(error.mock.callCount(), repo === "4" ? 0 : 1);
+  }
+  assert.match(String(error.mock.calls[0].arguments[0]), /No WhatsApp requester has access/);
+});
+
 test("version 1 upgrades keep opt-outs and prevent old opt-ins from reversing them", async t => {
   const { db, deliver, enroll } = fixture(t);
   await enroll();
@@ -74,6 +101,9 @@ test("version 1 upgrades keep opt-outs and prevent old opt-ins from reversing th
     DROP TABLE wa_publications;
     DROP TABLE wa_consent_events;
     DROP INDEX wa_pending_stops;
+    DROP TABLE wa_outcomes;
+    DROP TABLE wa_github_receipts;
+    ALTER TABLE wa_runs DROP COLUMN check_after_ms;
     DROP TABLE wa_notifications;
     DROP INDEX wa_callback_id;
     ALTER TABLE wa_outbox DROP COLUMN created_ms;

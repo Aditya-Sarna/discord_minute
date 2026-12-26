@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { finishReview } from "../../src/whatsapp/consent.js";
+import { handoffOnce } from "../../src/whatsapp/handoff.js";
 import { dispatchOne } from "../../src/whatsapp/transport.js";
 import { workOnce } from "../../src/whatsapp/worker.js";
 import { message } from "./fixture.js";
@@ -52,6 +53,34 @@ for (const [kind, notice] of Object.entries(notices)) {
     assert.equal(sent.length, 1);
   });
 
+  test(`a ${kind} hold during handoff resumes from its checkpoint without repeating a write`, async t => {
+    const { db, deliver, dispatch, sent, runId, makePreview } = await setup(t);
+    await workOnce(db, pilot, async () => makePreview(1));
+    await dispatch();
+    await deliver(reply("ask", "APPROVE"));
+    await dispatch();
+    await deliver({ ...reply("ok", "", 2), type: "interactive", interactive: {
+      type: "button_reply", button_reply: { id: sent[1].interactive!.action.buttons[0].reply.id },
+    } });
+    const comments: string[] = [];
+    let draft = true;
+    const connect = async () => ({
+      head: async () => ({ node: "n", number: 10, open: true, draft, sha: "1".repeat(40), branch: runId,
+        base: pilot.playground.github.defaultBranch, repoId: "4", baseRepoId: "4" }),
+      hasReview: async (_: string, body: string) => comments.includes(body),
+      comment: async (_: string, body: string) => { comments.push(body); if (comments.length === 1) await deliver(notice); },
+      markReady: async () => { draft = false; },
+    });
+    await handoffOnce(db, pilot, connect);
+    assert.deepEqual(job(db, "handoff"), { status: "queued", attempts: 0 });
+    assert.equal(db.prepare("SELECT handoff FROM wa_approvals").get()?.handoff, "pending");
+    await handoffOnce(db, pilot, connect);
+    assert.equal(draft, true);
+    review(db);
+    await handoffOnce(db, pilot, connect);
+    assert.equal(comments.length, 1);
+    assert.equal(db.prepare("SELECT handoff FROM wa_approvals").get()?.handoff, "done");
+  });
 }
 
 test("a hold on one requester leaves the job for review, and an opt-out still cancels it", async t => {

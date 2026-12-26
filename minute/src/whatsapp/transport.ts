@@ -8,6 +8,7 @@ import { endpointId, isFuture, noIdentityHold, unseal } from "./identity.js";
 import { ownedRun } from "./events.js";
 import { claimMessage, recordSendResult, type SendResult } from "./outbox.js";
 import { readProof } from "./proof.js";
+import { actionDigest } from "./routing.js";
 import { immediate } from "./schema.js";
 
 const control = z.object({ id: z.string().min(1).max(200), title: z.string().min(1).max(20) });
@@ -97,6 +98,30 @@ export function cloudApi(phone: string, version: string, token: string, request:
   };
 }
 
+// A version can change while the list waits in the outbox. Drop just the stale rows.
+function liveControls(db: DatabaseSync, id: string, controls: Controls, key: string): Controls | undefined {
+  const live = db.prepare(`
+    SELECT a.action FROM wa_actions a JOIN wa_outbox o ON o.id = a.outbox_id
+    JOIN wa_runs r ON r.run_id = a.run_id AND r.grant_id = o.grant_id
+    LEFT JOIN wa_outbox p ON p.id = a.source_id AND p.run_id = r.run_id AND p.revision = a.revision
+    WHERE a.outbox_id = ? AND a.digest = ? AND a.expires_ms > ? AND a.used_event_id IS NULL
+      AND r.closed_ms IS NULL AND r.active_job_id IS NULL AND r.version = a.run_version AND r.revision = a.revision
+      AND ((a.action = 'select' AND a.source_id IS NULL) OR
+        (p.state = 'accepted' AND p.delivery IS NOT 'failed' AND p.endpoint_id = o.endpoint_id AND p.grant_id = o.grant_id))
+  `);
+  const action = (token: string) => live.get(id, actionDigest(token), Date.now())?.action;
+  if ("rows" in controls) {
+    const rows = controls.rows.filter(row => action(row.id) === "select");
+    return rows.length ? { rows } : undefined;
+  }
+  const kind = action(controls.button.id);
+  if (kind === "approve") {
+    readProof(key, "desktop");
+    readProof(key, "mobile");
+  }
+  return kind === "approve" || kind === "close" ? controls : undefined;
+}
+
 export async function dispatchOne(db: DatabaseSync, pilot: Pilot, graph: Graph) {
   const endpoint = endpointId(db, pilot.destination);
   if (!endpoint || hasStopReview(db, endpoint)) return;
@@ -138,7 +163,10 @@ export async function dispatchOne(db: DatabaseSync, pilot: Pilot, graph: Graph) 
       LEFT JOIN runs s ON s.id = r.run_id
       WHERE o.id = ? AND o.state = 'sending' AND o.callback_id = ? AND o.created_ms > ?
         AND (o.run_id IS NULL OR (r.run_id IS NOT NULL AND
-          (o.revision IS NULL OR (r.closed_ms IS NULL AND r.revision = o.revision))))
+          (o.revision IS NULL OR (r.revision = o.revision AND (r.closed_ms IS NULL OR EXISTS (
+            SELECT 1 FROM wa_outcomes f WHERE f.run_id = r.run_id AND f.revision = o.revision
+              AND o.effect_key = 'outcome/' || r.repo_id || '/' || r.pr_number || '/' || f.outcome
+          ))))))
         AND (o.effect_key NOT GLOB 'proof/*' AND o.effect_key NOT GLOB 'resend/*'
           OR s.status = 'proof')
     `).get(id, callbackId, Date.now() - day);
@@ -159,11 +187,11 @@ export async function dispatchOne(db: DatabaseSync, pilot: Pilot, graph: Graph) 
       const content = contentSchema.parse(JSON.parse(unseal(["message", id, runId ?? grantId],
         row.encrypted as Uint8Array, pilot.keys.encryption)));
       preview = Boolean(content.view);
-      if (content.controls) throw new Error("Unsupported preview controls");
+      const controls = content.controls && liveControls(db, id, content.controls, String(row.proof_key));
       const media = content.view ? await graph.upload(readProof(String(row.proof_key), content.view)) : undefined;
       const current = recipient();
-      if (current?.bsuid === to.bsuid && current.consentMs === to.consentMs) {
-        result = await graph.send(to.bsuid, content.text, media, undefined, claim.callbackId);
+      if ((!content.controls || controls) && current?.bsuid === to.bsuid && current.consentMs === to.consentMs) {
+        result = await graph.send(to.bsuid, content.text, media, controls, claim.callbackId);
       }
     }
   } catch (error) {

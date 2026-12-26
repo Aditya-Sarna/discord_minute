@@ -10,6 +10,7 @@ import { registerWhatsAppWebhook } from "../../src/whatsapp/webhook.js";
 
 export const config = {
   WHATSAPP_APP_SECRET: "test-app-secret",
+  WHATSAPP_GITHUB_WEBHOOK_SECRET: "test-github-secret",
   WHATSAPP_WEBHOOK_VERIFY_TOKEN: "test-verify",
   WHATSAPP_APP_ID: "1",
   WHATSAPP_WABA_ID: "2",

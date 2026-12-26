@@ -170,7 +170,9 @@ test("expired preview sends only a verified static template, which cannot approv
   assert.equal(db.prepare("SELECT count(*) n FROM wa_actions").get()?.n, 0);
   assert.equal(db.prepare("SELECT count(*) n FROM jobs").get()?.n, 1);
   await dispatch();
-  assert.equal(sent[0].image?.id, "123");
+  assert.match(sent[0].text!.body, /Send REQUESTS to see your previews/);
+  await dispatch();
+  assert.equal(sent[1].image?.id, "123");
 });
 
 test("unapproved templates, arbitrary effects and expired controls never leave the service", async t => {

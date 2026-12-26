@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { playgroundById } from "../config.js";
 import { clampRequest, LIMITS } from "../limits.js";
 import { enqueue } from "../queue.js";
 import { takeToken } from "../rate-limit.js";
@@ -7,6 +8,7 @@ import { saveRun } from "../store.js";
 import type { Run } from "../types.js";
 import { immediate } from "./schema.js";
 import { hasStopReview } from "./consent.js";
+import { questionIn } from "./question.js";
 import { endpointId, resolveRequester, type Scope, type VerifiedSender, type Destination } from "./identity.js";
 
 export type Receipt = Destination & {
@@ -75,7 +77,8 @@ export function ownedRun(db: DatabaseSync, scope: Scope, requester: NonNullable<
   }
   if (!run || run.surface !== "whatsapp" || run.id !== runId || run.threadId !== run.id ||
       run.channelId !== requester.contactId || run.requesterId !== requester.memberId ||
-      run.playgroundId !== scope.playgroundId || run.status !== row.status || run.kind !== "tweak" ||
+      run.playgroundId !== scope.playgroundId || run.status !== row.status ||
+      (run.kind !== "tweak" && !(run.kind === "ask" && row.revision === 0 && row.pr_number === null)) ||
       (run.prNumber ?? null) !== row.pr_number || (row.pr_number !== null && run.branch !== run.id)) {
     return undefined;
   }
@@ -87,7 +90,7 @@ export function ownedRun(db: DatabaseSync, scope: Scope, requester: NonNullable<
 
 /** Call in acceptReceipt after verifying that the text starts a new request. */
 export function startRequest(db: DatabaseSync, input: RequesterInput & {
-  receiptId: string; text: string;
+  receiptId: string; text: string; followUp?: boolean;
 }, now = Date.now()): { decision: string; jobId?: string } {
   const requester = resolveRequester(db, input.scope, input.sender, input.lookupKey, input.providerMs, now);
   if (!requester || requester.consent !== "allowed" || hasStopReview(db, input.scope.endpointId) ||
@@ -99,13 +102,17 @@ export function startRequest(db: DatabaseSync, input: RequesterInput & {
     WHERE id = ? AND endpoint_id = ? AND provider_ms = ? AND decision = 'pending' AND kind = 'inbound'
   `).get(input.receiptId, input.scope.endpointId, input.providerMs);
   if (!receipt) return { decision: "invalid_receipt" };
-  if (!takeToken(`start:whatsapp:${requester.memberId}`, LIMITS.jobsPerUserHour, db)) return { decision: "rate_limited" };
+  const question = questionIn(text, playgroundById(input.scope.playgroundId)) ??
+    (input.followUp ? { text, allowed: true } : undefined);
+  if (question && !question.allowed) return { decision: "other_repository" };
+  const [quota, limit] = input.followUp ? ["iterate", LIMITS.iteratesPerUserHour] as const : ["start", LIMITS.jobsPerUserHour] as const;
+  if (!takeToken(`${quota}:whatsapp:${requester.memberId}`, limit, db)) return { decision: "rate_limited" };
   const id = `minute-${randomUUID()}`;
   const timestamp = new Date(now).toISOString();
   saveRun({
     id, surface: "whatsapp", channelId: requester.contactId, threadId: id, parentMessageId: input.receiptId,
     requesterId: requester.memberId, requesterName: "WhatsApp requester", playgroundId: input.scope.playgroundId,
-    request: text, originalAsk: text, status: "classifying", branch: id, kind: "tweak",
+    request: question?.text ?? text, originalAsk: text, status: "classifying", branch: id, kind: question ? "ask" : "tweak",
     createdAt: timestamp, updatedAt: timestamp,
   }, db);
   const jobId = enqueue("start", id, {}, 0, db);
