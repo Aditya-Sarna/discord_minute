@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, writeFileSync, readFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { isAllowedPath, isSafeRepoPath, normalizeRepoPath } from "../src/paths.js";
 import { applyPatchOps, applyUniqueReplace, type PatchOp } from "../src/patch.js";
 import { clampRequest, LIMITS } from "../src/limits.js";
+import { ensureAskWorkspace } from "../src/git.js";
 import { resetDbForTests, closeDb, getDb } from "../src/db.js";
 import { saveRun, getRun, claimRun, newRunId } from "../src/store.js";
 import { takeToken } from "../src/rate-limit.js";
@@ -759,4 +760,47 @@ test("ask: parse GitHub links, infer kind, rank files", () => {
   assert.equal(looksLikeWhereLive("where would this change live?"), true);
   const shown = snippetFromRepo(dir, "src/queue.ts");
   assert.match(shown || "", /enqueue/);
+});
+
+test("ensureAskWorkspace checks out a linked commit SHA instead of default branch", async () => {
+  const root = mkdtempSync(join(tmpdir(), "minute-git-ask-"));
+  const bare = join(root, "remote.git");
+  const work = join(root, "work");
+  const data = join(root, "data");
+  execFileSync("git", ["init", "--bare", bare]);
+  execFileSync("git", ["clone", bare, work]);
+  execFileSync("git", ["-C", work, "config", "user.name", "Test"]);
+  execFileSync("git", ["-C", work, "config", "user.email", "test@example.com"]);
+
+  writeFileSync(join(work, "file.txt"), "v1\n");
+  execFileSync("git", ["-C", work, "add", "file.txt"]);
+  execFileSync("git", ["-C", work, "commit", "-m", "first"]);
+  const c1 = execFileSync("git", ["-C", work, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+
+  writeFileSync(join(work, "file.txt"), "v2\n");
+  execFileSync("git", ["-C", work, "add", "file.txt"]);
+  execFileSync("git", ["-C", work, "commit", "-m", "second"]);
+  execFileSync("git", ["-C", work, "push", "origin", "HEAD"]);
+
+  const prevData = process.env.MINUTE_DATA_DIR;
+  const prevTok = process.env.GITHUB_TOKEN;
+  process.env.MINUTE_DATA_DIR = data;
+  process.env.GITHUB_TOKEN = prevTok || "test-token";
+  try {
+    const dir = await ensureAskWorkspace({
+      runId: "ask-commit-test",
+      owner: "o",
+      repo: "r",
+      ref: c1.slice(0, 7),
+      repoUrl: `file://${bare}`,
+    });
+    const head = execFileSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    assert.equal(head, c1);
+    assert.equal(readFileSync(join(dir, "file.txt"), "utf8"), "v1\n");
+  } finally {
+    if (prevData === undefined) delete process.env.MINUTE_DATA_DIR;
+    else process.env.MINUTE_DATA_DIR = prevData;
+    if (prevTok === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = prevTok;
+  }
 });
