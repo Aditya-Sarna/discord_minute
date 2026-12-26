@@ -39,6 +39,10 @@ const authEnvSchema = z.object({
   AUTH_OTP_MAX_ATTEMPTS: intFromEnv(5),
   AUTH_OTP_RESEND_COOLDOWN_SECONDS: intFromEnv(60),
   AUTH_OTP_RESENDS_PER_HOUR: intFromEnv(5),
+  AUTH_INACTIVITY_JOB_ENABLED: boolFromEnv(true),
+  AUTH_INACTIVITY_JOB_INTERVAL_HOURS: intFromEnv(24),
+  AUTH_INACTIVITY_MAX_EMAILS_PER_RUN: intFromEnv(100),
+  AUTH_INACTIVITY_RESERVATION_STALE_MINUTES: intFromEnv(30),
 });
 
 /// @brief Validated authentication module runtime configuration.
@@ -65,6 +69,10 @@ export type AuthConfig = {
   otpMaxAttempts: number;
   otpResendCooldownSeconds: number;
   otpResendsPerHour: number;
+  inactivityJobEnabled: boolean;
+  inactivityJobIntervalHours: number;
+  inactivityMaxEmailsPerRun: number;
+  inactivityReservationStaleMinutes: number;
 };
 
 /// @brief Parses and validates auth environment variables using Zod.
@@ -119,5 +127,9 @@ export function loadAuthConfig(env: NodeJS.ProcessEnv = process.env): AuthConfig
     otpMaxAttempts: parsed.AUTH_OTP_MAX_ATTEMPTS,
     otpResendCooldownSeconds: parsed.AUTH_OTP_RESEND_COOLDOWN_SECONDS,
     otpResendsPerHour: parsed.AUTH_OTP_RESENDS_PER_HOUR,
+    inactivityJobEnabled: parsed.AUTH_INACTIVITY_JOB_ENABLED,
+    inactivityJobIntervalHours: parsed.AUTH_INACTIVITY_JOB_INTERVAL_HOURS,
+    inactivityMaxEmailsPerRun: parsed.AUTH_INACTIVITY_MAX_EMAILS_PER_RUN,
+    inactivityReservationStaleMinutes: parsed.AUTH_INACTIVITY_RESERVATION_STALE_MINUTES,
   };
 }

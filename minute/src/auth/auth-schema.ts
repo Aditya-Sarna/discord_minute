@@ -121,4 +121,28 @@ export function initAuthSchema(db: DatabaseSync): void {
     db.exec("ALTER TABLE oauth_identities ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0");
     db.exec("UPDATE oauth_identities SET created_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000 WHERE created_at = 0");
   }
+  const lifecycleColumns = [
+    "last_successful_signin_at",
+    "deactivated_at",
+    "inactivity_warning_reserved_at",
+    "inactivity_warning_sent_at",
+    "deletion_due_at",
+  ];
+  const presentColumns = new Set(
+    (db.prepare("PRAGMA table_info(users)").all() as Array<{ name: string }>).map((column) => column.name),
+  );
+  for (const column of lifecycleColumns) {
+    if (!presentColumns.has(column)) db.exec(`ALTER TABLE users ADD COLUMN ${column} INTEGER`);
+  }
+  if (!presentColumns.has("last_successful_signin_at")) {
+    db.exec(
+      "UPDATE users SET last_successful_signin_at = (SELECT MAX(created_at) FROM sessions WHERE sessions.user_id = users.id)",
+    );
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_users_inactivity
+      ON users(status, deactivated_at, last_successful_signin_at);
+    CREATE INDEX IF NOT EXISTS idx_users_deletion_due
+      ON users(deletion_due_at) WHERE deletion_due_at IS NOT NULL;
+  `);
 }

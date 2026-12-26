@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import { log } from "../logger.js";
+import { removeUserAccountRecords } from "./account-removal.js";
 import { AuthError } from "./errors.js";
 import {
   consumeOtpChallenge,
@@ -7,7 +7,7 @@ import {
   incrementOtpAttempts,
 } from "./challenges.js";
 import { issueOtpChallenge } from "./otp-flow.js";
-import { verifyOtpCodeHmac, otpRateLimitKey } from "./otp.js";
+import { verifyOtpCodeHmac } from "./otp.js";
 import { verifyPassword } from "./password.js";
 import { consumeAuthRequest } from "./request-limits.js";
 import { withDbTransaction } from "./tx.js";
@@ -138,25 +138,9 @@ export function confirmAccountDeletion(
       throw new AuthError("OTP_CONSUMED", "This verification code has already been used.");
     }
 
-    const deleted = deps.db
-      .prepare("DELETE FROM users WHERE id = ? AND status = 'active'")
-      .run(userId);
-    if (deleted.changes !== 1) {
+    if (!removeUserAccountRecords(deps.db, userId)) {
       throw new AuthError("SESSION_REQUIRED", "Account is no longer available.");
     }
-
-    // rate_events has no user foreign key. Clear only this account's OTP, login,
-    // and deletion re-authentication keys; preserve IP limits shared with others.
-    const accountKeyHash = createHash("sha256")
-      .update(userId.trim().toLowerCase())
-      .digest("hex");
-    deps.db
-      .prepare("DELETE FROM rate_events WHERE key IN (?, ?, ?)")
-      .run(
-        otpRateLimitKey(userId),
-        "auth:login:account:" + accountKeyHash,
-        "auth:delete:account:" + accountKeyHash,
-      );
   });
 
   log.info(
