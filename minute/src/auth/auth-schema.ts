@@ -23,7 +23,7 @@ export function initAuthSchema(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS otp_challenges (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      purpose TEXT NOT NULL CHECK (purpose IN ('signup', 'login', 'reset')),
+      purpose TEXT NOT NULL CHECK (purpose IN ('signup', 'login', 'reset', 'delete')),
       code_hmac TEXT NOT NULL,
       expires_at INTEGER NOT NULL,
       attempts INTEGER NOT NULL DEFAULT 0,
@@ -77,6 +77,40 @@ export function initAuthSchema(db: DatabaseSync): void {
       ALTER TABLE users_migrated RENAME TO users;
       PRAGMA foreign_keys = ON;
     `);
+  }
+  // Existing databases need a table rebuild because SQLite cannot alter a CHECK constraint.
+  const otpTable = db.prepare(
+    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'otp_challenges'",
+  ).get() as { sql: string } | undefined;
+  if (otpTable && !otpTable.sql.includes("'delete'")) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.exec(`
+        CREATE TABLE otp_challenges_migrated (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          purpose TEXT NOT NULL CHECK (purpose IN ('signup', 'login', 'reset', 'delete')),
+          code_hmac TEXT NOT NULL,
+          expires_at INTEGER NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL,
+          consumed_at INTEGER,
+          created_at INTEGER NOT NULL,
+          last_sent_at INTEGER NOT NULL
+        );
+        INSERT INTO otp_challenges_migrated
+          (id, user_id, purpose, code_hmac, expires_at, attempts, max_attempts, consumed_at, created_at, last_sent_at)
+        SELECT id, user_id, purpose, code_hmac, expires_at, attempts, max_attempts, consumed_at, created_at, last_sent_at
+        FROM otp_challenges;
+        DROP TABLE otp_challenges;
+        ALTER TABLE otp_challenges_migrated RENAME TO otp_challenges;
+        CREATE INDEX idx_otp_challenges_user ON otp_challenges(user_id, purpose, created_at);
+      `);
+      db.exec("COMMIT");
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
   }
   const userColumns = db.prepare("PRAGMA table_info(users)").all() as Array<{ name: string }>;
   if (!userColumns.some((column) => column.name === "username_changed_at")) {

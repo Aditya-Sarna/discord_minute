@@ -40,8 +40,9 @@ function assertChallengeUsable(
 /// @param deps Injected authentication dependencies.
 /// @param userId Owning user identifier.
 /// @param email Normalized recipient email address.
-/// @param purpose Challenge purpose ("signup" or "login").
+/// @param purpose Purpose of the challenge ("signup", "login", "reset", or "delete").
 /// @param requestId Request correlation identifier for structured logs.
+/// @param maxAttempts Optional purpose-specific failed-attempt cap; existing flows use config default.
 /// @return Issued challenge id and expiration timestamp.
 /// @throws AuthError with OTP_RATE_LIMITED when hourly send limit is exceeded.
 export async function issueOtpChallenge(
@@ -50,6 +51,7 @@ export async function issueOtpChallenge(
   email: string,
   purpose: OtpPurpose,
   requestId: string,
+  maxAttempts = deps.config.otpMaxAttempts,
 ): Promise<ChallengeIssued> {
   const now = deps.now();
   if (!consumeOtpRateToken(deps.db, userId, deps.config.otpResendsPerHour, now)) {
@@ -64,7 +66,7 @@ export async function issueOtpChallenge(
     purpose,
     codeHmac: hashOtpCode(deps.config.otpSecret, challengeId, code),
     expiresAt,
-    maxAttempts: deps.config.otpMaxAttempts,
+    maxAttempts,
     now,
   });
   const mail = renderOtpEmail(purpose, code, deps.config.otpTtlMinutes);
@@ -83,7 +85,7 @@ export async function issueOtpChallenge(
 /// @param deps Injected authentication dependencies.
 /// @param challengeId Challenge identifier.
 /// @param code Six-digit candidate code.
-/// @param expectedPurpose Expected challenge purpose ("signup" or "login").
+/// @param expectedPurpose Expected challenge purpose for this verification flow.
 /// @param requestId Request correlation identifier for structured logs.
 /// @return Consumed OtpChallenge record.
 /// @throws AuthError when code is wrong, expired, already used, or attempt-exhausted.
