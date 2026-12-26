@@ -760,3 +760,22 @@ test("ask: parse GitHub links, infer kind, rank files", () => {
   const shown = snippetFromRepo(dir, "src/queue.ts");
   assert.match(shown || "", /enqueue/);
 });
+
+test("snippetFromRepo prefers exact path and requires whole path segments", () => {
+  const dir = mkdtempSync(join(tmpdir(), "minute-snippet-"));
+  mkdirSync(join(dir, "a/src"), { recursive: true });
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "a/src/test.ts"), "export const wrong = true;\n");
+  writeFileSync(join(dir, "src/test.ts"), "export const exact = true;\n");
+  writeFileSync(join(dir, "myconfig.ts"), "export const other = true;\n");
+  writeFileSync(join(dir, "a/dup.ts"), "export const a = 1;\n");
+  writeFileSync(join(dir, "src/dup.ts"), "export const b = 2;\n");
+
+  const exact = snippetFromRepo(dir, "src/test.ts");
+  assert.match(exact || "", /\*\*src\/test\.ts\*\*/);
+  assert.match(exact || "", /exact = true/);
+
+  assert.equal(snippetFromRepo(dir, "config.ts"), undefined);
+  assert.equal(snippetFromRepo(dir, "dup.ts"), undefined);
+  assert.match(snippetFromRepo(dir, "myconfig.ts") || "", /other = true/);
+});
