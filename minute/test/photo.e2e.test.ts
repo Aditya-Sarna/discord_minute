@@ -27,6 +27,7 @@ test("captureAfter boots a fixture and writes desktop + phone PNGs", { timeout: 
 
   const playground: Playground = {
     id: "fixture",
+    slackChannelIds: [],
     discordChannelIds: [],
     github: { owner: "o", repo: "r", defaultBranch: "main" },
     preview: {

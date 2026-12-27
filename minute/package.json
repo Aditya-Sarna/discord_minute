@@ -8,7 +8,7 @@
     "dev": "tsx watch src/index.ts",
     "start": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",
-    "test": "env -u PLAYWRIGHT_BROWSERS_PATH node --import tsx --test test/**/*.test.ts",
+    "test": "node scripts/run-tests.mjs",
     "check:ready": "tsx scripts/check-ready.ts",
     "ci": "tsc --noEmit && npm test",
     "discord:commands": "tsx scripts/register-discord.ts",

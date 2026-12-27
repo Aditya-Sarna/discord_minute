@@ -10,6 +10,7 @@ import { clampRequest, LIMITS } from "../src/limits.js";
 import { resetDbForTests, closeDb, getDb } from "../src/db.js";
 import { saveRun, getRun, claimRun, newRunId } from "../src/store.js";
 import { takeToken } from "../src/rate-limit.js";
+import { parseMinuteConfig } from "../src/config.js";
 import { parseTurn, needsRouteClarify, mentionBody, spokenProofCaption, clipChat } from "../src/turns.js";
 import { classifyFilename, inferAttachRole } from "../src/attachments.js";
 import { filesFromDiff, prBodyFromChange, titleFromChange } from "../src/pr-describe.js";
@@ -139,6 +140,62 @@ test("clampRequest strips and caps", () => {
   assert.equal(clampRequest("x".repeat(LIMITS.requestChars + 50)).length, LIMITS.requestChars);
 });
 
+test("config parses Slack and Discord identifiers", () => {
+  const config = parseMinuteConfig(`
+minute:
+  name: Office
+  admins:
+    slackUserIds: [UA1]
+    discordUserIds: [UD1]
+    githubLogins: [octocat]
+  requesters:
+    slackUserIds: [UR1]
+    discordUserIds: [UR2]
+  tech:
+    slackUserIds: [UT1]
+    discordUserIds: [UT2]
+  playgrounds:
+    - id: website
+      slackChannelIds: [CS1]
+      discordChannelIds: [CD1]
+      github:
+        owner: o
+        repo: r
+`);
+
+  assert.equal(config.name, "Office");
+  assert.deepEqual(config.admins.slackUserIds, ["UA1"]);
+  assert.deepEqual(config.admins.discordUserIds, ["UD1"]);
+  assert.deepEqual(config.admins.githubLogins, ["octocat"]);
+  assert.deepEqual(config.requesters.slackUserIds, ["UR1"]);
+  assert.deepEqual(config.requesters.discordUserIds, ["UR2"]);
+  assert.deepEqual(config.tech.slackUserIds, ["UT1"]);
+  assert.deepEqual(config.tech.discordUserIds, ["UT2"]);
+  assert.deepEqual(config.playgrounds[0]?.slackChannelIds, ["CS1"]);
+  assert.deepEqual(config.playgrounds[0]?.discordChannelIds, ["CD1"]);
+});
+
+test("config defaults optional identifier lists to empty", () => {
+  const config = parseMinuteConfig(`
+minute:
+  playgrounds:
+    - id: website
+      github:
+        owner: o
+        repo: r
+`);
+
+  assert.deepEqual(config.admins.slackUserIds, []);
+  assert.deepEqual(config.admins.discordUserIds, []);
+  assert.deepEqual(config.admins.githubLogins, []);
+  assert.deepEqual(config.requesters.slackUserIds, []);
+  assert.deepEqual(config.requesters.discordUserIds, []);
+  assert.deepEqual(config.tech.slackUserIds, []);
+  assert.deepEqual(config.tech.discordUserIds, []);
+  assert.deepEqual(config.playgrounds[0]?.slackChannelIds, []);
+  assert.deepEqual(config.playgrounds[0]?.discordChannelIds, []);
+});
+
 test("sqlite run claim", () => {
   const file = join(mkdtempSync(join(tmpdir(), "minute-db-")), "t.sqlite");
   resetDbForTests(file);
@@ -244,6 +301,7 @@ index 111..222 100644
   assert.equal(titleFromChange("forest green homepage header"), "minute: forest green homepage header");
   const playground: Playground = {
     id: "web",
+    slackChannelIds: [],
     discordChannelIds: ["1"],
     github: { owner: "o", repo: "r", defaultBranch: "main" },
     preview: {
@@ -313,6 +371,7 @@ test("previewDir uses frontend when package.json is nested", () => {
   writeFileSync(join(dir, "frontend/package.json"), "{}");
   const playground: Playground = {
     id: "web",
+    slackChannelIds: [],
     discordChannelIds: [],
     github: { owner: "o", repo: "r", defaultBranch: "main" },
     preview: {
@@ -528,6 +587,7 @@ test("scratch: slug, intent, refuse, scaffold, Discord picker", () => {
 
   const playground: Playground = {
     id: "web",
+    slackChannelIds: [],
     discordChannelIds: [],
     github: { owner: "o", repo: "r", defaultBranch: "main" },
     preview: {

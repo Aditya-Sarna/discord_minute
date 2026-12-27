@@ -491,7 +491,7 @@ The backend tests cover:
 <details>
   <summary><b>CI</b></summary>
 
-[minute/.github/workflows/ci.yml](minute/.github/workflows/ci.yml) runs on pushes and pull requests:
+[.github/workflows/ci.yml](.github/workflows/ci.yml) runs on pushes and pull requests:
 
 1. Node 22 setup.
 2. npm dependencies.

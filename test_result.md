@@ -25,7 +25,7 @@ The React page showed status, the loop, playgrounds, people, and runs. It kept p
 
 ## CI
 
-`.github/workflows/ci.yml` inside `minute/` runs on push to main and on pull requests. The job uses Node 22, `npm ci`, Playwright Chromium, `tsc --noEmit`, and `npm test`.
+`.github/workflows/ci.yml` at the repository root runs on push to main and on pull requests. The job uses Node 22, `npm ci` in `minute/`, Playwright Chromium, `tsc --noEmit`, and `npm test`.
 
 ## How we start it
 

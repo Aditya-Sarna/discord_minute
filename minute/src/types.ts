@@ -64,6 +64,7 @@ export type Run = {
 
 export type Playground = {
   id: string;
+  slackChannelIds: string[];
   discordChannelIds: string[];
   github: {
     owner: string;
@@ -90,17 +91,17 @@ export type Playground = {
 export type MinuteConfig = {
   name: string;
   admins: {
-    discordUserIds: string[];
-    slackUserIds?: string[];
+    slackUserIds: string[];
     discordUserIds: string[];
     githubLogins: string[];
   };
   requesters: {
-    slackUserIds?: string[];
+    slackUserIds: string[];
     discordUserIds: string[];
   };
   tech: {
-    slackUserIds?: string[];
+    slackUserIds: string[];
+    discordUserIds: string[];
   };
   playgrounds: Playground[];
 };
