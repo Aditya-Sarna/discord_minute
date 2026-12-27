@@ -190,6 +190,13 @@ test("mentionBody strips bot mention", () => {
   assert.equal(mentionBody("<@123> make it green", "123"), "make it green");
 });
 
+test("Slack text entities are decoded once", () => {
+  assert.equal(mentionBody('<@123> say "Terms &amp; Conditions" instead', "123"),
+    'say "Terms & Conditions" instead');
+  assert.equal(mentionBody("show &lt;h1&gt; safely"), "show <h1> safely");
+  assert.equal(mentionBody("keep &amp;lt; encoded"), "keep &lt; encoded");
+});
+
 test("needsRouteClarify", () => {
   assert.equal(needsRouteClarify("green header", ["/", "/notes"]), true);
   assert.equal(needsRouteClarify("notes tab", ["/", "/notes"]), false);
