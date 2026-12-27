@@ -2,6 +2,7 @@ export type Surface = "slack" | "discord" | "whatsapp";
 
 export type RunStatus =
   | "classifying"
+  | "starting"
   | "working"
   | "proof"
   | "handed_off"

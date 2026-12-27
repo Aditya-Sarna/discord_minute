@@ -551,11 +551,16 @@ async function handleParsedButton(interaction: ButtonInteraction, parsed: { acti
       await interaction.reply({ content: "Only the requester can pick.", ephemeral: true });
       return;
     }
+    const claimed = claimRun(run.id, "classifying", "starting");
+    if (!claimed) {
+      await interaction.reply({ content: "That choice was already made. Reply in the thread to continue.", ephemeral: true });
+      return;
+    }
     await interaction.deferUpdate();
     const route = decodeURIComponent(parsed.extra || "/");
-    run.request = `${run.originalAsk || run.request} (on ${route})`;
-    saveRun(run);
-    enqueueStart(run.id, run.pendingAttachments || []);
+    claimed.request = `${claimed.originalAsk || claimed.request} (on ${route})`;
+    saveRun(claimed);
+    enqueueStart(claimed.id, claimed.pendingAttachments || []);
     return;
   }
   if (parsed.action === "attach") {
@@ -563,19 +568,34 @@ async function handleParsedButton(interaction: ButtonInteraction, parsed: { acti
       await interaction.reply({ content: "Only the requester can pick.", ephemeral: true });
       return;
     }
-    await interaction.deferUpdate();
     const role = parsed.extra as "match" | "spec" | "asset";
-    const files = (run.pendingAttachments || []).map((f) => ({ ...f, role }));
-    run.pendingAttachments = files;
-    saveRun(run);
     const phrase =
       role === "match" ? "match this" : role === "spec" ? "read this as spec" : "put this in the repo";
     if (run.status === "classifying" && !run.prNumber) {
-      run.request = run.originalAsk && run.originalAsk !== "(see attached file)" ? `${run.originalAsk} — ${phrase}` : phrase;
-      saveRun(run);
-      enqueueStart(run.id, files);
+      const claimed = claimRun(run.id, "classifying", "starting");
+      if (!claimed) {
+        await interaction.reply({ content: "That choice was already made. Reply in the thread to continue.", ephemeral: true });
+        return;
+      }
+      await interaction.deferUpdate();
+      const files = (claimed.pendingAttachments || []).map((f) => ({ ...f, role }));
+      claimed.pendingAttachments = files;
+      claimed.request =
+        claimed.originalAsk && claimed.originalAsk !== "(see attached file)"
+          ? `${claimed.originalAsk} — ${phrase}`
+          : phrase;
+      saveRun(claimed);
+      enqueueStart(claimed.id, files);
       return;
     }
+    if (run.status !== "proof") {
+      await interaction.reply({ content: "That choice was already made. Reply in the thread to continue.", ephemeral: true });
+      return;
+    }
+    await interaction.deferUpdate();
+    const files = (run.pendingAttachments || []).map((f) => ({ ...f, role }));
+    run.pendingAttachments = files;
+    saveRun(run);
     enqueueIterate(run.id, phrase, files);
   }
 }
