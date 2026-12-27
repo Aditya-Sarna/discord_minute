@@ -114,14 +114,14 @@ test("loadAuthConfig validates defaults and production constraints", () => {
   assert.equal(dev.idleTimeoutDays, 30);
   assert.equal(dev.maxSessionDays, 90);
   assert.equal(dev.maxDevices, 2);
-  assert.equal(dev.deviceLimitMode, "evict_oldest");
+  assert.equal(dev.deviceLimitMode, "block");
   assert.equal(dev.breachFailOpen, true);
   assert.equal(dev.cookieSameSite, "lax");
   assert.equal(dev.cookieSecure, false);
   assert.equal(dev.otpResendCooldownSeconds, 60);
   assert.equal(dev.otpResendsPerHour, 5);
 
-  const crossOrigin = loadAuthConfig({ AUTH_COOKIE_SAMESITE: "none" });
+  const crossOrigin = loadAuthConfig({ NODE_ENV: "test", AUTH_COOKIE_SAMESITE: "none" });
   assert.equal(crossOrigin.cookieSecure, true);
 
   assert.throws(() =>
