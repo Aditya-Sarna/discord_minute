@@ -109,7 +109,7 @@ function cookieHeader(jar: Record<string, string>): string {
     .join("; ");
 }
 
-test("signup creates pending user, requires OTP, supports optional username & collision retries", async () => {
+test("signup creates a pending user and assigns its generated username after OTP verification", async () => {
   const h = await createHarness();
   try {
     h.setNextCode(420_007);
@@ -126,17 +126,17 @@ test("signup creates pending user, requires OTP, supports optional username & co
     const row = h.db.prepare("SELECT status, email, username FROM users").get() as {
       status: string;
       email: string;
-      username: string;
+      username: string | null;
     };
     assert.equal(row.status, "pending");
     assert.equal(row.email, "alice@example.com");
-    assert.match(row.username, /^[a-z]+_[a-z]+_\d{4}$/);
+    assert.equal(row.username, null);
 
     // Unverified user cannot log in yet and receives standard INVALID_CREDENTIALS
     const preLogin = await h.app.inject({
       method: "POST",
       url: "/auth/login",
-      payload: { username: row.username, password: "lantern-meadow-9" },
+      payload: { identifier: row.email, password: "lantern-meadow-9" },
     });
     assert.equal(preLogin.statusCode, 401);
     assert.equal(preLogin.json().error.code, "INVALID_CREDENTIALS");
@@ -149,7 +149,8 @@ test("signup creates pending user, requires OTP, supports optional username & co
       payload: { challengeId, code },
     });
     assert.equal(verifyRes.statusCode, 200);
-    assert.equal(verifyRes.json().user.username, row.username);
+    const username = verifyRes.json().user.username as string;
+    assert.match(username, /^[a-z]+_[a-z]+_\d{4}$/);
     const cookies = cookieMap(verifyRes);
     assert.ok(cookies[SESSION_COOKIE_NAME]);
     assert.ok(cookies[DEVICE_COOKIE_NAME]);
@@ -160,7 +161,7 @@ test("signup creates pending user, requires OTP, supports optional username & co
       headers: { cookie: cookieHeader(cookies) },
     });
     assert.equal(meRes.statusCode, 200);
-    assert.equal(meRes.json().user.username, row.username);
+    assert.equal(meRes.json().user.username, username);
   } finally {
     await h.close();
   }
@@ -218,7 +219,7 @@ test("password login attempts are rate limited per source IP", async () => {
       const attempt = await h.app.inject({
         method: "POST",
         url: "/auth/login",
-        payload: { username: "unknown_user", password: "lantern-meadow-9" },
+        payload: { identifier: `unknown_user_${i}`, password: "lantern-meadow-9" },
       });
       assert.equal(attempt.statusCode, 401);
       assert.equal(attempt.json().error.code, "INVALID_CREDENTIALS");
@@ -226,7 +227,7 @@ test("password login attempts are rate limited per source IP", async () => {
     const limited = await h.app.inject({
       method: "POST",
       url: "/auth/login",
-      payload: { username: "unknown_user", password: "lantern-meadow-9" },
+      payload: { identifier: "unknown_user_after_ip_limit", password: "lantern-meadow-9" },
     });
     assert.equal(limited.statusCode, 429);
     assert.equal(limited.json().error.code, "AUTH_RATE_LIMITED");
@@ -377,22 +378,23 @@ test("login rejects wrong/unknown passwords with same shape, requires OTP, and r
       url: "/auth/signup",
       payload: { email: "dana@example.com", password: "lantern-meadow-9", username: "dana_dev" },
     });
-    await h.app.inject({
+    const signupVerify = await h.app.inject({
       method: "POST",
       url: "/auth/signup/verify",
       payload: { challengeId: s.json().challengeId, code: "100001" },
     });
+    const username = signupVerify.json().user.username as string;
     h.email.clear();
 
     const unknownRes = await h.app.inject({
       method: "POST",
       url: "/auth/login",
-      payload: { username: "nobody_here", password: "lantern-meadow-9" },
+      payload: { identifier: "nobody_here", password: "lantern-meadow-9" },
     });
     const wrongPwRes = await h.app.inject({
       method: "POST",
       url: "/auth/login",
-      payload: { username: "DANA_DEV", password: "wrong-password-1" },
+      payload: { identifier: username.toUpperCase(), password: "wrong-password-1" },
     });
     assert.equal(unknownRes.statusCode, 401);
     assert.equal(wrongPwRes.statusCode, 401);
@@ -403,7 +405,7 @@ test("login rejects wrong/unknown passwords with same shape, requires OTP, and r
     const loginRes = await h.app.inject({
       method: "POST",
       url: "/auth/login",
-      payload: { username: "dana_dev", password: "lantern-meadow-9" },
+      payload: { identifier: username, password: "lantern-meadow-9" },
     });
     assert.equal(loginRes.statusCode, 200);
     assert.equal(loginRes.headers["set-cookie"], undefined);
@@ -437,6 +439,7 @@ test("sessions enforce 30d idle expiry, 90d max-age expiry, 1h last_seen_at thro
       url: "/auth/signup/verify",
       payload: { challengeId: s.json().challengeId, code: "300001" },
     });
+    const username = v.json().user.username as string;
     const cookies = cookieMap(v);
 
     const beforeSeen = (
@@ -481,7 +484,7 @@ test("sessions enforce 30d idle expiry, 90d max-age expiry, 1h last_seen_at thro
     const l = await h.app.inject({
       method: "POST",
       url: "/auth/login",
-      payload: { username: "eve_dev", password: "lantern-meadow-9" },
+      payload: { identifier: username, password: "lantern-meadow-9" },
     });
     const lv = await h.app.inject({
       method: "POST",
@@ -511,7 +514,7 @@ test("sessions enforce 30d idle expiry, 90d max-age expiry, 1h last_seen_at thro
     const l2 = await h.app.inject({
       method: "POST",
       url: "/auth/login",
-      payload: { username: "eve_dev", password: "lantern-meadow-9" },
+      payload: { identifier: username, password: "lantern-meadow-9" },
     });
     const lv2 = await h.app.inject({
       method: "POST",
@@ -537,7 +540,7 @@ test("sessions enforce 30d idle expiry, 90d max-age expiry, 1h last_seen_at thro
 });
 
 test("device limit counts tabs sharing minute_device once and evicts oldest on 3rd device", async () => {
-  const h = await createHarness();
+  const h = await createHarness({ configOverrides: { deviceLimitMode: "evict_oldest" } });
   try {
     h.setNextCode(400_001);
     const s = await h.app.inject({
@@ -550,6 +553,7 @@ test("device limit counts tabs sharing minute_device once and evicts oldest on 3
       url: "/auth/signup/verify",
       payload: { challengeId: s.json().challengeId, code: "400001" },
     });
+    const username = v1.json().user.username as string;
     const dev1 = cookieMap(v1);
 
     // Tab 2 on same browser sends dev1's minute_device cookie -> replaces session, still 1 device
@@ -558,7 +562,7 @@ test("device limit counts tabs sharing minute_device once and evicts oldest on 3
     const lTab2 = await h.app.inject({
       method: "POST",
       url: "/auth/login",
-      payload: { username: "dev_user", password: "lantern-meadow-9" },
+      payload: { identifier: username, password: "lantern-meadow-9" },
     });
     const vTab2 = await h.app.inject({
       method: "POST",
@@ -575,7 +579,7 @@ test("device limit counts tabs sharing minute_device once and evicts oldest on 3
     const l2 = await h.app.inject({
       method: "POST",
       url: "/auth/login",
-      payload: { username: "dev_user", password: "lantern-meadow-9" },
+      payload: { identifier: username, password: "lantern-meadow-9" },
     });
     const v2 = await h.app.inject({
       method: "POST",
@@ -598,7 +602,7 @@ test("device limit counts tabs sharing minute_device once and evicts oldest on 3
     const l3 = await h.app.inject({
       method: "POST",
       url: "/auth/login",
-      payload: { username: "dev_user", password: "lantern-meadow-9" },
+      payload: { identifier: username, password: "lantern-meadow-9" },
     });
     h.email.clear();
     const v3 = await h.app.inject({
@@ -633,7 +637,7 @@ test("device limit counts tabs sharing minute_device once and evicts oldest on 3
   }
 });
 
-test("deviceLimitMode=block rejects 3rd device and generated usernames retry on collision", async () => {
+test("deviceLimitMode=block rejects the 3rd device", async () => {
   const h = await createHarness({ configOverrides: { deviceLimitMode: "block" } });
   try {
     h.setNextCode(500_001);
@@ -656,7 +660,7 @@ test("deviceLimitMode=block rejects 3rd device and generated usernames retry on 
     const l2 = await h.app.inject({
       method: "POST",
       url: "/auth/login",
-      payload: { username: uname, password: "lantern-meadow-9" },
+      payload: { identifier: uname, password: "lantern-meadow-9" },
     });
     assert.equal(
       (
@@ -674,7 +678,7 @@ test("deviceLimitMode=block rejects 3rd device and generated usernames retry on 
     const l3 = await h.app.inject({
       method: "POST",
       url: "/auth/login",
-      payload: { username: uname, password: "lantern-meadow-9" },
+      payload: { identifier: uname, password: "lantern-meadow-9" },
     });
     const v3 = await h.app.inject({
       method: "POST",
