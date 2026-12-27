@@ -27,7 +27,11 @@ export function parseTurn(raw: string, hasAttachments: boolean): Turn {
 export function mentionBody(content: string, botId?: string): string {
   let text = content;
   if (botId) text = text.replace(new RegExp(`<@!?${botId}>`, "g"), "");
-  return text.replace(/\0/g, "").trim();
+  return decodeSlackText(text).replace(/\0/g, "").trim();
+}
+
+export function decodeSlackText(content: string): string {
+  return content.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 }
 
 export function needsRouteClarify(request: string, routes: string[]): boolean {

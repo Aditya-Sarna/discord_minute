@@ -8,7 +8,7 @@ import { log } from "./logger.js";
 import { rateLimitedMessage, takeIterateToken, takeStartToken } from "./rate-limit.js";
 import { claimRun, getRun, runByThread, busyRunInThread, saveRun } from "./store.js";
 import { slackAdapter } from "./surfaces/slack.js";
-import { busyAck, mentionBody, parseTurn } from "./turns.js";
+import { busyAck, decodeSlackText, mentionBody, parseTurn } from "./turns.js";
 import { enqueueCancel, enqueueHandoff, enqueueIterate, enqueueUndo } from "./jobs.js";
 import { canActOnRun, signButton } from "./buttons.js";
 import type { Attachment } from "./types.js";
@@ -291,7 +291,7 @@ export async function connectSlack() {
         channel: event.channel,
         threadTs,
         userId: event.user,
-        text: event.text || "",
+        text: decodeSlackText(event.text || ""),
         files,
       });
     } catch (err) {
