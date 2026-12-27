@@ -103,7 +103,13 @@ export async function startRun(opts: {
   attachments?: Attachment[];
   chat: ChatAdapter;
 }): Promise<Run> {
-  const run = getRun(opts.run.id) ?? opts.run;
+  const current = getRun(opts.run.id) ?? opts.run;
+  const run = claimRun(
+    current.id,
+    current.status === "starting" ? "starting" : "classifying",
+    "working",
+  );
+  if (!run) return getRun(current.id) ?? current;
   const base = playgroundForChannel(run.surface, run.channelId) ?? playgroundForRun(run);
   if (!base) {
     await opts.chat.postRefuse(

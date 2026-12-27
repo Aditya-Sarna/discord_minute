@@ -519,6 +519,62 @@ test("handleSignedAction enqueues handoff", () => {
   closeDb();
 });
 
+test("route and attachment choices are claimed once while classifying", () => {
+  const file = join(mkdtempSync(join(tmpdir(), "minute-choice-")), "t.sqlite");
+  resetDbForTests(file);
+  const run: Run = {
+    id: "minute-choice-route",
+    surface: "discord",
+    channelId: "c",
+    threadId: "t-route",
+    parentMessageId: "p",
+    requesterId: "u1",
+    requesterName: "Priya",
+    playgroundId: "web",
+    request: "make the header green",
+    originalAsk: "make the header green",
+    status: "classifying",
+    branch: "b",
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  saveRun(run);
+
+  const routeChoice = signButton("route", run.id, encodeURIComponent("/settings"));
+  assert.equal(handleSignedAction({ customId: routeChoice, userId: "u1" }), undefined);
+  assert.match(getRun(run.id)?.request ?? "", /on \/settings/);
+  assert.equal(getRun(run.id)?.status, "starting");
+  const secondRouteChoice = signButton("route", run.id, encodeURIComponent("/account"));
+  assert.match(handleSignedAction({ customId: secondRouteChoice, userId: "u1" }) ?? "", /already made/);
+  assert.match(getRun(run.id)?.request ?? "", /on \/settings/);
+  assert.equal(
+    (getDb().prepare("SELECT COUNT(*) AS count FROM jobs WHERE run_id = ? AND type = 'start'").get(run.id) as { count: number }).count,
+    1,
+  );
+
+  const attachRun: Run = {
+    ...run,
+    id: "minute-choice-attach",
+    threadId: "t-attach",
+    parentMessageId: "p-attach",
+    request: "(see attached file)",
+    originalAsk: "(see attached file)",
+    pendingAttachments: [{ name: "spec.pdf", url: "https://example.test/spec.pdf" }],
+  };
+  saveRun(attachRun);
+  const attachChoice = signButton("attach", attachRun.id, "spec");
+  assert.equal(handleSignedAction({ customId: attachChoice, userId: "u1" }), undefined);
+  assert.equal(getRun(attachRun.id)?.status, "starting");
+  assert.equal(getRun(attachRun.id)?.pendingAttachments?.[0]?.role, "spec");
+  assert.match(handleSignedAction({ customId: signButton("attach", attachRun.id, "asset"), userId: "u1" }) ?? "", /already made/);
+  assert.equal(getRun(attachRun.id)?.pendingAttachments?.[0]?.role, "spec");
+  assert.equal(
+    (getDb().prepare("SELECT COUNT(*) AS count FROM jobs WHERE run_id = ? AND type = 'start'").get(attachRun.id) as { count: number }).count,
+    1,
+  );
+  closeDb();
+});
+
 test("scratch: slug, intent, refuse, scaffold, Discord picker", () => {
   assert.equal(scratchRepoName("A notes page for my class", "class-notes"), "class-notes");
   assert.equal(scratchRepoName("!!!"), "minute-project");

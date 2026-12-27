@@ -1,7 +1,7 @@
 import { playgroundForChannel } from "./config.js";
 import { createRunDraft } from "./protocol.js";
 import { enqueueStart, enqueueIterate, enqueueHandoff, enqueueCancel, enqueueUndo } from "./jobs.js";
-import { getRun, saveRun } from "./store.js";
+import { claimRun, getRun, saveRun } from "./store.js";
 import { clampRequest } from "./limits.js";
 import { parseButton, canActOnRun, signButton } from "./buttons.js";
 import { isAdmin } from "./access.js";
@@ -108,27 +108,38 @@ export function handleSignedAction(opts: { customId: string; userId: string }): 
   }
   if (parsed.action === "route") {
     if (opts.userId !== run.requesterId && !admin) return "Only the requester can pick.";
+    const claimed = claimRun(run.id, "classifying", "starting");
+    if (!claimed) return "That choice was already made. Reply in the thread to continue.";
     const route = decodeURIComponent(parsed.extra || "/");
-    run.request = `${run.originalAsk || run.request} (on ${route})`;
-    saveRun(run);
-    enqueueStart(run.id, run.pendingAttachments || []);
+    claimed.request = `${claimed.originalAsk || claimed.request} (on ${route})`;
+    saveRun(claimed);
+    enqueueStart(claimed.id, claimed.pendingAttachments || []);
     return;
   }
   if (parsed.action === "attach") {
     if (opts.userId !== run.requesterId && !admin) return "Only the requester can pick.";
     const role = parsed.extra as "match" | "spec" | "asset";
-    const files = (run.pendingAttachments || []).map((f) => ({ ...f, role }));
-    run.pendingAttachments = files;
-    saveRun(run);
     const phrase =
       role === "match" ? "match this" : role === "spec" ? "read this as spec" : "put this in the repo";
     if (run.status === "classifying" && !run.prNumber) {
-      run.request =
-        run.originalAsk && run.originalAsk !== "(see attached file)" ? `${run.originalAsk} — ${phrase}` : phrase;
-      saveRun(run);
-      enqueueStart(run.id, files);
+      const claimed = claimRun(run.id, "classifying", "starting");
+      if (!claimed) return "That choice was already made. Reply in the thread to continue.";
+      const files = (claimed.pendingAttachments || []).map((f) => ({ ...f, role }));
+      claimed.pendingAttachments = files;
+      claimed.request =
+        claimed.originalAsk && claimed.originalAsk !== "(see attached file)"
+          ? `${claimed.originalAsk} — ${phrase}`
+          : phrase;
+      saveRun(claimed);
+      enqueueStart(claimed.id, files);
       return;
     }
+    if (run.status !== "proof") {
+      return "That choice was already made. Reply in the thread to continue.";
+    }
+    const files = (run.pendingAttachments || []).map((f) => ({ ...f, role }));
+    run.pendingAttachments = files;
+    saveRun(run);
     enqueueIterate(run.id, phrase, files);
   }
   return undefined;

@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { getDb } from "./db.js";
 import type { Run, RunStatus, Surface } from "./types.js";
 
-const BUSY: RunStatus[] = ["classifying", "working"];
+const BUSY: RunStatus[] = ["classifying", "starting", "working"];
 
 export function newRunId(): string {
   const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 13);
