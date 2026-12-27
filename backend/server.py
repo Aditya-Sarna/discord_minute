@@ -81,8 +81,11 @@ async def complete(req: CompleteReq):
 
 
 async def _bridge(path: str):
+    token = os.environ.get("MINUTE_INTERNAL_TOKEN")
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
     async with httpx.AsyncClient(timeout=10) as c:
-        r = await c.get(f"{MINUTE_INTERNAL_URL}{path}")
+        r = await c.get(f"{MINUTE_INTERNAL_URL}{path}", headers=headers)
+        r.raise_for_status()
         return r.json()
 
 
