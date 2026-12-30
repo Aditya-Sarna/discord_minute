@@ -2,7 +2,7 @@ import { App } from "@slack/bolt";
 import type { WebClient } from "@slack/web-api";
 import { isAdmin, isRequester, listGranted, denyMessage, grant, revoke } from "./access.js";
 import { handleSignedAction, beginSurfaceRun } from "./conversation.js";
-import { loadConfig, repoLabel } from "./config.js";
+import { loadConfig, playgroundForChannel, repoLabel } from "./config.js";
 import { downloadAttachment } from "./download.js";
 import { log } from "./logger.js";
 import { rateLimitedMessage, takeIterateToken, takeStartToken } from "./rate-limit.js";
@@ -20,7 +20,7 @@ export const slackStatus = {
 };
 
 type SlackFile = {
-  name?: string;
+  name?: string | null;
   mimetype?: string;
   url_private?: string;
   url_private_download?: string;
@@ -36,13 +36,20 @@ function threadUrl(channelId: string, threadTs: string): string {
   return `https://slack.com/archives/${channelId}/p${threadTs.replace(".", "")}`;
 }
 
+const DOWNLOAD_FAILED = "Couldn’t download that attachment. Try again.";
+
+/// Returns only file metadata that can be downloaded; safe to compute before any check.
+function usableSlackFiles(files: SlackFile[] | undefined): SlackFile[] {
+  return (files ?? []).filter((f) => f.name && (f.url_private_download || f.url_private));
+}
+
+/// Downloads usable Slack attachments into the message's upload folder.
 async function slackFiles(files: SlackFile[] | undefined, folder: string): Promise<Attachment[]> {
   const out: Attachment[] = [];
-  for (const file of files ?? []) {
+  for (const file of usableSlackFiles(files)) {
     const url = file.url_private_download || file.url_private;
-    if (!url || !file.name) continue;
     out.push(
-      await downloadAttachment(folder, { name: file.name, url, contentType: file.mimetype }, {
+      await downloadAttachment(folder, { name: file.name!, url: url!, contentType: file.mimetype }, {
         Authorization: `Bearer ${token()}`,
       }),
     );
@@ -60,32 +67,35 @@ async function displayName(client: WebClient, userId: string, fallback?: string)
   }
 }
 
+/// Starts a Slack run, loading attachments only after access, rate limit and channel checks pass.
 async function startMinute(opts: {
   client: WebClient;
   userId: string;
   userName: string;
   channelId: string;
   text: string;
-  files?: Attachment[];
+  loadFiles?: () => Promise<Attachment[]>;
   kind?: Kind;
   replyTo?: string;
 }): Promise<string | undefined> {
   if (!isRequester("slack", opts.userId)) return denyMessage();
   if (!takeStartToken("slack", opts.userId)) return rateLimitedMessage();
+  const files =
+    playgroundForChannel("slack", opts.channelId) && opts.loadFiles ? await opts.loadFiles() : [];
   return beginSurfaceRun({
     surface: "slack",
     userId: opts.userId,
     userName: opts.userName,
     channelId: opts.channelId,
     text: opts.text,
-    files: opts.files,
+    files,
     kind: opts.kind,
     threadUrl: (threadTs) => threadUrl(opts.channelId, threadTs),
     openThread: async () => {
       const posted = await opts.client.chat.postMessage({
         channel: opts.channelId,
         thread_ts: opts.replyTo,
-        text: `On it — ${(opts.text || opts.files?.[0]?.name || "new Minute").slice(0, 180)}`,
+        text: `On it — ${(opts.text || files[0]?.name || "new Minute").slice(0, 180)}`,
       });
       const ts = posted.ts;
       if (!ts) throw new Error("Slack did not return a thread id");
@@ -143,7 +153,6 @@ export async function connectSlack() {
           threadTs: command.thread_ts,
           userId: command.user_id,
           text,
-          files: [],
         });
         return;
       }
@@ -257,46 +266,11 @@ export async function connectSlack() {
   });
 
   app.event("app_mention", async ({ event, client }) => {
-    try {
-      if (event.thread_ts || !event.user) return;
-      const files = await slackFiles("files" in event ? (event.files as SlackFile[] | undefined) : undefined, event.ts);
-      const text = mentionBody(event.text || "", slackStatus.botUserId);
-      const userName = await displayName(client, event.user);
-      const err = await startMinute({
-        client,
-        userId: event.user,
-        userName,
-        channelId: event.channel,
-        text,
-        files,
-        replyTo: event.ts,
-      });
-      if (err) await client.chat.postMessage({ channel: event.channel, thread_ts: event.ts, text: err });
-    } catch (err) {
-      log.error({ err }, "slack mention");
-    }
+    await onAppMention(client, event);
   });
 
   app.event("message", async ({ event, client }) => {
-    try {
-      if (!("user" in event) || !event.user || !("text" in event)) return;
-      if ("bot_id" in event && event.bot_id) return;
-      if (event.user === slackStatus.botUserId) return;
-      const subtype = "subtype" in event ? event.subtype : undefined;
-      if (subtype && subtype !== "file_share") return;
-      const threadTs = "thread_ts" in event ? event.thread_ts : undefined;
-      if (!threadTs || !("channel" in event)) return;
-      const files = await slackFiles("files" in event ? (event.files as SlackFile[] | undefined) : undefined, event.ts);
-      await onThreadReply(client, {
-        channel: event.channel,
-        threadTs,
-        userId: event.user,
-        text: event.text || "",
-        files,
-      });
-    } catch (err) {
-      log.error({ err }, "slack message");
-    }
+    await onSlackMessage(client, event);
   });
 
   app.error(async (err) => {
@@ -312,9 +286,75 @@ export async function connectSlack() {
   return { app, client: app.client, stop: () => app.stop() };
 }
 
+/// Handles a top-level @mention, loading files only inside startMinute after all checks pass.
+export async function onAppMention(
+  client: WebClient,
+  event: { thread_ts?: string; user?: string; text?: string; channel: string; ts: string; files?: SlackFile[] },
+) {
+  try {
+    if (event.thread_ts || !event.user) return;
+    const text = mentionBody(event.text || "", slackStatus.botUserId);
+    const userName = await displayName(client, event.user);
+    const err = await startMinute({
+      client,
+      userId: event.user,
+      userName,
+      channelId: event.channel,
+      text,
+      loadFiles: () => slackFiles(event.files, event.ts),
+      replyTo: event.ts,
+    });
+    if (err) await client.chat.postMessage({ channel: event.channel, thread_ts: event.ts, text: err });
+  } catch (err) {
+    log.error({ err }, "slack mention");
+  }
+}
+
+/// Handles a Slack message in a thread, passing raw file metadata to onThreadReply.
+export async function onSlackMessage(
+  client: WebClient,
+  event: {
+    ts: string;
+    channel?: string;
+    thread_ts?: string;
+    user?: string;
+    text?: string;
+    subtype?: string;
+    bot_id?: string;
+    files?: SlackFile[];
+  },
+) {
+  try {
+    if (!event.user || event.text === undefined) return;
+    if (event.bot_id) return;
+    if (event.user === slackStatus.botUserId) return;
+    if (event.subtype && event.subtype !== "file_share") return;
+    const threadTs = event.thread_ts;
+    if (!threadTs || !event.channel) return;
+    await onThreadReply(client, {
+      channel: event.channel,
+      threadTs,
+      userId: event.user,
+      text: event.text || "",
+      ts: event.ts,
+      files: event.files,
+    });
+  } catch (err) {
+    log.error({ err }, "slack message");
+  }
+}
+
+/// Handles a thread reply, downloading files only after every check that can reject it has passed.
 async function onThreadReply(
   client: WebClient,
-  msg: { channel: string; threadTs: string; userId: string; text: string; files: Attachment[] },
+  msg: {
+    channel: string;
+    threadTs: string;
+    userId: string;
+    text: string;
+    ts?: string;
+    files?: SlackFile[];
+  },
 ) {
   if (busyRunInThread("slack", msg.threadTs)) {
     await client.chat.postMessage({ channel: msg.channel, thread_ts: msg.threadTs, text: busyAck() });
@@ -324,7 +364,8 @@ async function onThreadReply(
   if (!run || (run.status !== "proof" && run.status !== "classifying")) return;
   if (msg.userId !== run.requesterId && !isAdmin("slack", msg.userId)) return;
 
-  const turn = parseTurn(msg.text, msg.files.length > 0);
+  const usable = usableSlackFiles(msg.files);
+  const turn = parseTurn(msg.text, usable.length > 0);
   const admin = isAdmin("slack", msg.userId);
   const allowed = canActOnRun({ userId: msg.userId, requesterId: run.requesterId, isAdmin: admin });
 
@@ -345,18 +386,42 @@ async function onThreadReply(
     return;
   }
   if (run.status !== "proof") return;
-  if (msg.userId !== run.requesterId) return;
+
+  const folder = msg.ts || msg.threadTs;
+  const needsFiles =
+    usable.length > 0 &&
+    (turn.kind === "need_attach_intent" || turn.kind === "mobile" || turn.kind === "tweak");
+
+  if (msg.userId !== run.requesterId) {
+    // Admin who is not the requester: files are saved for the thread, but no iteration starts.
+    if (needsFiles) {
+      try {
+        await slackFiles(usable, folder);
+      } catch {
+        await client.chat.postMessage({ channel: msg.channel, thread_ts: msg.threadTs, text: DOWNLOAD_FAILED });
+      }
+    }
+    return;
+  }
   if (!claimRun(run.id, "proof", "working")) return;
   if (!takeIterateToken("slack", msg.userId)) {
     claimRun(run.id, "working", "proof");
     await client.chat.postMessage({ channel: msg.channel, thread_ts: msg.threadTs, text: rateLimitedMessage() });
     return;
   }
+  let files: Attachment[];
+  try {
+    files = needsFiles ? await slackFiles(usable, folder) : [];
+  } catch {
+    claimRun(run.id, "working", "proof");
+    await client.chat.postMessage({ channel: msg.channel, thread_ts: msg.threadTs, text: DOWNLOAD_FAILED });
+    return;
+  }
   if (turn.kind === "need_attach_intent") {
     claimRun(run.id, "working", "proof");
     const live = getRun(run.id);
     if (live) {
-      live.pendingAttachments = msg.files;
+      live.pendingAttachments = files;
       saveRun(live);
     }
     await slackAdapter(client, { channel: msg.channel, threadTs: msg.threadTs }).askWithChips("What should I do with this?", [
@@ -371,12 +436,12 @@ async function onThreadReply(
     return;
   }
   if (turn.kind === "mobile") {
-    enqueueIterate(run.id, "show me mobile", msg.files);
+    enqueueIterate(run.id, "show me mobile", files);
     return;
   }
-  if (turn.kind !== "tweak" || (!turn.text && msg.files.length === 0)) {
+  if (turn.kind !== "tweak" || (!turn.text && files.length === 0)) {
     claimRun(run.id, "working", "proof");
     return;
   }
-  enqueueIterate(run.id, turn.text || "(see attached file)", msg.files);
+  enqueueIterate(run.id, turn.text || "(see attached file)", files);
 }
