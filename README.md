@@ -1,7 +1,7 @@
 # Minute
 
 <p>
-  <b>Talk in Slack. See the change. Approve it. Let tech review the PR.</b>
+  <b>Talk in Discord. See the change. Approve it. Let tech review the PR.</b>
 </p>
 
 <p>
@@ -13,7 +13,7 @@
   <a href="#testing">Testing</a>
 </p>
 
-> Minute is a Slack-driven visual handoff system. A stakeholder describes a small change or supplies a reference, Minute edits an isolated Git branch, starts the app, captures a real desktop and mobile screenshot, and opens or updates a pull request.
+> Minute is a Discord-driven visual handoff system. A stakeholder describes a small change or supplies a reference, Minute edits an isolated Git branch, starts the app, captures a real desktop and mobile screenshot, and opens or updates a pull request.
 
 ## See the loop
 
@@ -355,7 +355,7 @@ Tech can then approve, merge, close, or request changes on GitHub. Minute detect
 - Node.js 22+
 - npm
 - Git
-- Slack bot token, app-level token, and signing secret (Socket Mode)
+- Discord bot token and application credentials
 - GitHub PAT with repository and pull-request write access
 - Ollama or another supported LLM backend
 - Playwright Chromium
