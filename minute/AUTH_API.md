@@ -135,10 +135,13 @@ again can no longer lock the person out. `GET /auth/devices` lists the same set
 and leaves expired sessions out. Presenting the cookie of such a session returns
 `SESSION_EXPIRED` with the matching reason.
 
-Signup always returns the same challenge response for an existing address.
-Minute emails the address if it is already registered. Pending accounts expire
-after 24 hours. If HIBP is unavailable, `AUTH_BREACH_FAIL_OPEN=true` allows
-signup to continue; set it to `false` to reject signup until the check works.
+Signup retries for pending accounts issue a fresh, stored OTP challenge and
+replace the pending account's password hash only after the new OTP email is sent
+successfully. If delivery fails, the new challenge is removed while existing
+signup challenges and credentials remain unchanged. Already-active addresses keep
+the same privacy-preserving generic response. Pending accounts expire after
+24 hours. If HIBP is unavailable, `AUTH_BREACH_FAIL_OPEN=true` allows signup
+to continue; set it to `false` to reject signup until the check works.
 `AUTH_COOKIE_SECURE` may be explicitly set to `true` or `false`; otherwise it
 follows production and `SameSite=None` settings. `FASTIFY_TRUST_PROXY` identifies
 the trusted FastAPI proxy hop and defaults to `127.0.0.1`. Configure it to the
