@@ -128,6 +128,13 @@ least recently active device and send a notice email. Session idle timeout and
 maximum age default to 30 and 90 days. The session cookie max-age is 90 days;
 the server enforces the 30-day idle timeout and 90-day absolute maximum.
 
+Only usable sessions count toward the device limit. A session past the idle
+timeout or the absolute maximum is revoked (reason `idle` or `max_age`) when
+the same account signs in on a new device, so old sessions that nobody opened
+again can no longer lock the person out. `GET /auth/devices` lists the same set
+and leaves expired sessions out. Presenting the cookie of such a session returns
+`SESSION_EXPIRED` with the matching reason.
+
 Signup always returns the same challenge response for an existing address.
 Minute emails the address if it is already registered. Pending accounts expire
 after 24 hours. If HIBP is unavailable, `AUTH_BREACH_FAIL_OPEN=true` allows

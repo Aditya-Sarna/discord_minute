@@ -16,6 +16,7 @@ import {
   type AuthSession,
 } from "./sessions.js";
 import { recordSuccessfulSignin } from "./inactivity-store.js";
+import { sessionExpiredError, sessionLimitsMs } from "./session-limits.js";
 import { revokeSessionByTokenHash, touchSessionLastSeen } from "./session-writes.js";
 import type { AuthDeps, AuthenticatedResult } from "./types.js";
 import type { AuthUser } from "./users.js";
@@ -52,6 +53,7 @@ export async function createAuthenticatedSession(
     maxDevices: deps.config.maxDevices,
     limitMode: deps.config.deviceLimitMode,
     now,
+    ...sessionLimitsMs(deps.config),
   });
 
   if (evictedSession) {
@@ -104,6 +106,9 @@ export function requireSession(deps: AuthDeps, req: FastifyRequest, reply: Fasti
   const now = deps.now();
   if (session.revokedAt !== null) {
     reply.clearCookie(SESSION_COOKIE_NAME, clearCookieOptions(deps.config));
+    if (session.revokedReason === "idle" || session.revokedReason === "max_age") {
+      throw sessionExpiredError(session.revokedReason, deps.config.idleTimeoutDays);
+    }
     if (session.revokedReason === "device_limit") {
       throw new AuthError(
         "SESSION_REVOKED",
@@ -117,17 +122,13 @@ export function requireSession(deps: AuthDeps, req: FastifyRequest, reply: Fasti
     revokeSessionByTokenHash(deps.db, session.idHash, "max_age", now);
     reply.clearCookie(SESSION_COOKIE_NAME, clearCookieOptions(deps.config));
     log.info({ event: "auth.session.revoked", requestId: req.id, userId: user.id }, "max age");
-    throw new AuthError("SESSION_EXPIRED", "For your security, please sign in again.", "max_age");
+    throw sessionExpiredError("max_age", deps.config.idleTimeoutDays);
   }
   if (now - session.lastSeenAt > deps.config.idleTimeoutDays * DAY_MS) {
     revokeSessionByTokenHash(deps.db, session.idHash, "idle", now);
     reply.clearCookie(SESSION_COOKIE_NAME, clearCookieOptions(deps.config));
     log.info({ event: "auth.session.revoked", requestId: req.id, userId: user.id }, "idle");
-    throw new AuthError(
-      "SESSION_EXPIRED",
-      `You were signed out after ${deps.config.idleTimeoutDays} days of inactivity.`,
-      "idle",
-    );
+    throw sessionExpiredError("idle", deps.config.idleTimeoutDays);
   }
   if (now - session.lastSeenAt >= HOUR_MS) {
     touchSessionLastSeen(deps.db, session.idHash, now);
