@@ -24,6 +24,7 @@ type TestHarness = {
   setNow: (ms: number) => void;
   advance: (ms: number) => void;
   setNextCode: (n: number) => void;
+  setEmailFailure: (fails: boolean) => void;
   close: () => Promise<void>;
 };
 
@@ -36,9 +37,13 @@ async function createHarness(opts?: {
   const dir = mkdtempSync(join(tmpdir(), "minute-auth-flow-"));
   const db = resetDbForTests(join(dir, "flow.sqlite"));
   const email = new InMemoryEmailSender();
-  const emailSender: EmailSender = opts?.failEmail
-    ? { send: async () => { throw new Error("delivery unavailable"); } }
-    : email;
+  let emailDeliveryFails = opts?.failEmail ?? false;
+  const emailSender: EmailSender = {
+    send: async (to, subject, textBody, htmlBody) => {
+      if (emailDeliveryFails) throw new Error("delivery unavailable");
+      await email.send(to, subject, textBody, htmlBody);
+    },
+  };
   let currentNow = 1_700_000_000_000;
   let nextOtp = 123_456;
   let seq = 0;
@@ -77,6 +82,9 @@ async function createHarness(opts?: {
     },
     setNextCode: (n: number) => {
       nextOtp = n;
+    },
+    setEmailFailure: (fails: boolean) => {
+      emailDeliveryFails = fails;
     },
     close: async () => {
       await app.close();
@@ -161,6 +169,201 @@ test("signup creates pending user, requires OTP, supports optional username & co
     });
     assert.equal(meRes.statusCode, 200);
     assert.equal(meRes.json().user.username, row.username);
+  } finally {
+    await h.close();
+  }
+});
+
+test("expired pending signup can be retried with a fresh OTP and replacement password", async () => {
+  const h = await createHarness();
+  try {
+    const first = await h.app.inject({
+      method: "POST",
+      url: "/auth/signup",
+      payload: { email: "retry@example.com", password: "lantern-meadow-9" },
+    });
+    assert.equal(first.statusCode, 201);
+    const firstChallengeId = first.json().challengeId as string;
+    assert.equal(h.email.sent.length, 1);
+
+    h.advance(10 * MIN_MS + 1);
+    const expired = await h.app.inject({
+      method: "POST",
+      url: "/auth/signup/verify",
+      payload: { challengeId: firstChallengeId, code: extractOtp(h.email.sent[0]!.textBody) },
+    });
+    assert.equal(expired.statusCode, 400);
+    assert.equal(expired.json().error.code, "OTP_EXPIRED");
+
+    const retry = await h.app.inject({
+      method: "POST",
+      url: "/auth/signup",
+      payload: { email: "retry@example.com", password: "river-stone-8" },
+    });
+    assert.equal(retry.statusCode, 201);
+    const retryChallengeId = retry.json().challengeId as string;
+    assert.notEqual(retryChallengeId, firstChallengeId);
+    assert.equal(h.email.sent.length, 2);
+
+    const account = h.db
+      .prepare("SELECT id, status FROM users WHERE email = ?")
+      .get("retry@example.com") as { id: string; status: string };
+    assert.equal(account.status, "pending");
+    assert.equal(
+      (h.db.prepare("SELECT COUNT(*) AS n FROM users WHERE email = ?").get("retry@example.com") as { n: number }).n,
+      1,
+      "retry must reuse the existing pending account",
+    );
+
+    const oldChallenge = h.db
+      .prepare("SELECT consumed_at FROM otp_challenges WHERE id = ?")
+      .get(firstChallengeId) as { consumed_at: number | null };
+    assert.notEqual(oldChallenge.consumed_at, null, "the previous signup challenge must be invalidated");
+
+    const staleCode = await h.app.inject({
+      method: "POST",
+      url: "/auth/signup/verify",
+      payload: { challengeId: firstChallengeId, code: extractOtp(h.email.sent[0]!.textBody) },
+    });
+    assert.equal(staleCode.statusCode, 409);
+    assert.equal(staleCode.json().error.code, "OTP_CONSUMED");
+
+    const verified = await h.app.inject({
+      method: "POST",
+      url: "/auth/signup/verify",
+      payload: { challengeId: retryChallengeId, code: extractOtp(h.email.sent[1]!.textBody) },
+    });
+    assert.equal(verified.statusCode, 200);
+    assert.equal(verified.json().user.email, "retry@example.com");
+
+    const oldPasswordLogin = await h.app.inject({
+      method: "POST",
+      url: "/auth/login",
+      payload: { identifier: "retry@example.com", password: "lantern-meadow-9" },
+    });
+    assert.equal(oldPasswordLogin.statusCode, 401);
+    assert.equal(oldPasswordLogin.json().error.code, "INVALID_CREDENTIALS");
+
+    const newPasswordLogin = await h.app.inject({
+      method: "POST",
+      url: "/auth/login",
+      payload: { identifier: "retry@example.com", password: "river-stone-8" },
+    });
+    assert.equal(newPasswordLogin.statusCode, 200);
+  } finally {
+    await h.close();
+  }
+});
+
+test("pending signup retry email failure preserves the previous usable OTP and password", async () => {
+  const h = await createHarness();
+  try {
+    const first = await h.app.inject({
+      method: "POST",
+      url: "/auth/signup",
+      payload: { email: "retry-failure@example.com", password: "lantern-meadow-9" },
+    });
+    assert.equal(first.statusCode, 201);
+    const firstChallengeId = first.json().challengeId as string;
+    const firstCode = extractOtp(h.email.sent[0]!.textBody);
+    const originalPasswordHash = (
+      h.db.prepare(
+        "SELECT c.password_hash FROM credentials c JOIN users u ON u.id = c.user_id WHERE u.email = ?",
+      ).get("retry-failure@example.com") as { password_hash: string }
+    ).password_hash;
+
+    h.advance(60_000);
+    h.setEmailFailure(true);
+    const retry = await h.app.inject({
+      method: "POST",
+      url: "/auth/signup",
+      payload: { email: "retry-failure@example.com", password: "river-stone-8" },
+    });
+    assert.equal(retry.statusCode, 502);
+    assert.equal(retry.json().error.code, "EMAIL_SEND_FAILED");
+    assert.equal(h.email.sent.length, 1, "failed delivery must not be recorded as sent");
+
+    const oldChallenge = h.db
+      .prepare("SELECT consumed_at FROM otp_challenges WHERE id = ?")
+      .get(firstChallengeId) as { consumed_at: number | null };
+    assert.equal(oldChallenge.consumed_at, null, "the previous challenge must remain usable");
+
+    const remainingChallenges = h.db
+      .prepare("SELECT id FROM otp_challenges WHERE user_id = (SELECT id FROM users WHERE email = ?) AND purpose = 'signup' AND consumed_at IS NULL")
+      .all("retry-failure@example.com") as { id: string }[];
+    assert.deepEqual(remainingChallenges.map((row) => row.id), [firstChallengeId]);
+
+    const currentPasswordHash = (
+      h.db.prepare(
+        "SELECT c.password_hash FROM credentials c JOIN users u ON u.id = c.user_id WHERE u.email = ?",
+      ).get("retry-failure@example.com") as { password_hash: string }
+    ).password_hash;
+    assert.equal(currentPasswordHash, originalPasswordHash, "failed delivery must not replace the password");
+
+    h.setEmailFailure(false);
+    const verified = await h.app.inject({
+      method: "POST",
+      url: "/auth/signup/verify",
+      payload: { challengeId: firstChallengeId, code: firstCode },
+    });
+    assert.equal(verified.statusCode, 200);
+    assert.equal(verified.json().user.email, "retry-failure@example.com");
+  } finally {
+    await h.close();
+  }
+});
+
+test("already verified signup keeps the generic existing-account response and credentials", async () => {
+  const h = await createHarness();
+  try {
+    const first = await h.app.inject({
+      method: "POST",
+      url: "/auth/signup",
+      payload: { email: "active-retry@example.com", password: "lantern-meadow-9" },
+    });
+    assert.equal(first.statusCode, 201);
+
+    const verified = await h.app.inject({
+      method: "POST",
+      url: "/auth/signup/verify",
+      payload: { challengeId: first.json().challengeId, code: extractOtp(h.email.sent[0]!.textBody) },
+    });
+    assert.equal(verified.statusCode, 200);
+
+    h.email.clear();
+    const duplicate = await h.app.inject({
+      method: "POST",
+      url: "/auth/signup",
+      payload: { email: "active-retry@example.com", password: "river-stone-8" },
+    });
+    assert.equal(duplicate.statusCode, 201);
+    assert.equal(h.email.sent.length, 1);
+    assert.match(h.email.sent[0]!.textBody, /use your existing account or contact support/i);
+
+    const syntheticChallenge = duplicate.json().challengeId as string;
+    assert.equal(
+      (h.db.prepare("SELECT COUNT(*) AS n FROM otp_challenges WHERE id = ?").get(syntheticChallenge) as { n: number }).n,
+      0,
+      "active-account response must not create a usable signup challenge",
+    );
+    assert.equal(
+      (h.db.prepare("SELECT COUNT(*) AS n FROM users WHERE email = ? AND status = 'active'").get("active-retry@example.com") as { n: number }).n,
+      1,
+    );
+
+    const oldPasswordLogin = await h.app.inject({
+      method: "POST",
+      url: "/auth/login",
+      payload: { identifier: "active-retry@example.com", password: "lantern-meadow-9" },
+    });
+    assert.equal(oldPasswordLogin.statusCode, 200);
+
+    const newPasswordLogin = await h.app.inject({
+      method: "POST",
+      url: "/auth/login",
+      payload: { identifier: "active-retry@example.com", password: "river-stone-8" },
+    });
+    assert.equal(newPasswordLogin.statusCode, 401);
   } finally {
     await h.close();
   }
