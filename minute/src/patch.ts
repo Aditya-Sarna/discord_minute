@@ -95,14 +95,14 @@ export function applyUniqueReplace(content: string, search: string, replace: str
   if (!search) throw new Error("Empty search");
   const hits = hitCount(content, search);
   if (hits === 0) throw new Error("Search not found");
-  if (hits === 1) return content.replace(search, replace);
+  if (hits === 1) return content.replace(search, () => replace);
   const at = pickMatchIndex(content, search, hint);
   const expanded = expandNeedle(content, search, at);
   if (!expanded) throw new Error(`Search not unique (${hits} hits)`);
   const { needle, start } = expanded;
   const offset = at - start;
   const nextNeedle = needle.slice(0, offset) + replace + needle.slice(offset + search.length);
-  return content.replace(needle, nextNeedle);
+  return content.replace(needle, () => nextNeedle);
 }
 
 export function applyPatchOps(

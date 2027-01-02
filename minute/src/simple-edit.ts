@@ -343,12 +343,12 @@ function copyMarkup(content: string, next: string, target?: string): string | un
   const button = /<(button)([^>]*)>([^<]*)<\/button>/i;
   if (target === "button" || target === "label") {
     const m = content.match(button);
-    if (m) return content.replace(m[0], `<${m[1]}${m[2]}>${escaped}</${m[1]}>`);
+    if (m) return content.replace(m[0], () => `<${m[1]}${m[2]}>${escaped}</${m[1]}>`);
   }
   const m = content.match(heading);
-  if (m) return content.replace(m[0], `<h1${m[1]}>${escaped}</h1>`);
+  if (m) return content.replace(m[0], () => `<h1${m[1]}>${escaped}</h1>`);
   const jsx = content.match(/<h1([^>]*)>\s*\{?["'`]([^"'`]+)["'`]\}?\s*<\/h1>/);
-  if (jsx) return content.replace(jsx[0], `<h1${jsx[1]}>${escaped}</h1>`);
+  if (jsx) return content.replace(jsx[0], () => `<h1${jsx[1]}>${escaped}</h1>`);
   return undefined;
 }
 
