@@ -157,16 +157,15 @@ export async function pushBranch(dir: string, branch: string) {
   await git(dir).push("origin", branch, ["--set-upstream"]);
 }
 
-/** Force-with-lease only on Minute feature branches — never main/master. */
-export async function pushMinuteBranch(dir: string, branch: string, force = false) {
-  if (force) {
-    if (/^(main|master)$/i.test(branch)) {
-      throw new Error("refusing force-push of the default branch");
-    }
-    await git(dir).push("origin", branch, ["--force-with-lease"]);
-    return;
+/** Moves a Minute feature branch back, on GitHub first and then in the workspace — never main/master. */
+export async function pushUndo(dir: string, branch: string, undo: Undo) {
+  if (/^(main|master)$/i.test(branch)) {
+    throw new Error("refusing force-push of the default branch");
   }
-  await git(dir).push("origin", branch, ["--set-upstream"]);
+  const repo = git(dir);
+  // The clone only tracks the default branch, so the lease has to name the commit it expects.
+  await repo.push("origin", `${undo.to}:refs/heads/${branch}`, [`--force-with-lease=refs/heads/${branch}:${undo.from}`]);
+  await repo.reset(["--hard", undo.to]);
 }
 
 export async function worktreeDirty(dir: string, ignorePrefix = ".minute"): Promise<boolean> {
@@ -174,17 +173,38 @@ export async function worktreeDirty(dir: string, ignorePrefix = ".minute"): Prom
   return status.files.some((f) => !f.path.startsWith(ignorePrefix));
 }
 
-export async function revertLastMinuteCommit(dir: string): Promise<boolean> {
+/** The commit an undo starts from and the one before it. */
+export type Undo = { from: string; to: string };
+
+/**
+ * Finds the step back from the last Minute commit. Undefined when only the first version is left.
+ * `undoTo` is where an earlier try was going. If the pull request is already there, that try is
+ * finished instead of removing another version.
+ */
+export async function findUndo(
+  dir: string,
+  branch: string,
+  defaultBranch: string,
+  undoTo?: string,
+): Promise<Undo | undefined> {
   const repo = git(dir);
-  const log = await repo.log({ maxCount: 8 });
-  const last = log.latest;
-  if (!last || !/^minute:/i.test(last.message)) return false;
-  try {
-    await repo.reset(["--hard", "HEAD~1"]);
-    return true;
-  } catch {
-    return false;
+  const head = `refs/remotes/origin/${branch}`;
+  const base = `refs/remotes/origin/${defaultBranch}`;
+  await repo.fetch(["origin", `+refs/heads/${branch}:${head}`, `+refs/heads/${defaultBranch}:${base}`]);
+  // Start from the pull request. The workspace may still hold a tweak that failed to push.
+  await repo.reset(["--hard", head]);
+  const from = (await repo.revparse(["HEAD"])).trim();
+  if (from === undoTo) return { from, to: from };
+  // Merged Minute commits on the default branch look like versions of this run, so git must know
+  // where the branch left it. A workspace cloned again later is too shallow for that.
+  if (!(await repo.raw(["merge-base", base, head])).trim()) {
+    await repo.fetch(["--unshallow", "origin", defaultBranch]);
   }
+  const subjects = (await repo.raw(["log", "--format=%s", `${base}..${head}`])).split("\n");
+  const isMinute = (subject: string) => /^minute:/i.test(subject);
+  if (subjects.filter(isMinute).length < 2) return undefined;
+  if (!isMinute(subjects[0]!)) throw new Error("someone else has changed this pull request since");
+  return { from, to: (await repo.revparse(["HEAD~1"])).trim() };
 }
 
 export async function pruneWorkspace(runId: string) {
