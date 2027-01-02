@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { initAuthSchema } from "./auth/auth-schema.js";
 import { dataDir } from "./limits.js";
+import { migrateWhatsApp } from "./whatsapp/schema.js";
 
 let db: DatabaseSync | undefined;
 
@@ -13,8 +14,21 @@ export function getDb(): DatabaseSync {
 
 export function openDb(file?: string): DatabaseSync {
   const path = file ?? resolve(dataDir(), "minute.sqlite");
-  mkdirSync(resolve(path, ".."), { recursive: true });
+  if (path !== ":memory:") mkdirSync(resolve(path, ".."), { recursive: true });
   const opened = new DatabaseSync(path);
+  const previous = db;
+  try {
+    initialize(opened);
+    migrateWhatsApp(opened);
+  } catch (error) {
+    db = previous;
+    opened.close();
+    throw error;
+  }
+  return opened;
+}
+
+function initialize(opened: DatabaseSync) {
   opened.exec("PRAGMA journal_mode = WAL");
   opened.exec("PRAGMA busy_timeout = 5000");
   opened.exec("PRAGMA foreign_keys = ON");
@@ -65,7 +79,6 @@ export function openDb(file?: string): DatabaseSync {
   `);
   initAuthSchema(opened);
   db = opened;
-  return opened;
 }
 
 export function closeDb() {

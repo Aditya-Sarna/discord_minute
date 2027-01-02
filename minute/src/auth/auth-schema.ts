@@ -23,7 +23,7 @@ export function initAuthSchema(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS otp_challenges (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      purpose TEXT NOT NULL CHECK (purpose IN ('signup', 'login', 'reset')),
+      purpose TEXT NOT NULL CHECK (purpose IN ('signup', 'login', 'reset', 'delete')),
       code_hmac TEXT NOT NULL,
       expires_at INTEGER NOT NULL,
       attempts INTEGER NOT NULL DEFAULT 0,
@@ -78,6 +78,40 @@ export function initAuthSchema(db: DatabaseSync): void {
       PRAGMA foreign_keys = ON;
     `);
   }
+  // Existing databases need a table rebuild because SQLite cannot alter a CHECK constraint.
+  const otpTable = db.prepare(
+    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'otp_challenges'",
+  ).get() as { sql: string } | undefined;
+  if (otpTable && !otpTable.sql.includes("'delete'")) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.exec(`
+        CREATE TABLE otp_challenges_migrated (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          purpose TEXT NOT NULL CHECK (purpose IN ('signup', 'login', 'reset', 'delete')),
+          code_hmac TEXT NOT NULL,
+          expires_at INTEGER NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL,
+          consumed_at INTEGER,
+          created_at INTEGER NOT NULL,
+          last_sent_at INTEGER NOT NULL
+        );
+        INSERT INTO otp_challenges_migrated
+          (id, user_id, purpose, code_hmac, expires_at, attempts, max_attempts, consumed_at, created_at, last_sent_at)
+        SELECT id, user_id, purpose, code_hmac, expires_at, attempts, max_attempts, consumed_at, created_at, last_sent_at
+        FROM otp_challenges;
+        DROP TABLE otp_challenges;
+        ALTER TABLE otp_challenges_migrated RENAME TO otp_challenges;
+        CREATE INDEX idx_otp_challenges_user ON otp_challenges(user_id, purpose, created_at);
+      `);
+      db.exec("COMMIT");
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+  }
   const userColumns = db.prepare("PRAGMA table_info(users)").all() as Array<{ name: string }>;
   if (!userColumns.some((column) => column.name === "username_changed_at")) {
     db.exec("ALTER TABLE users ADD COLUMN username_changed_at INTEGER");
@@ -87,4 +121,28 @@ export function initAuthSchema(db: DatabaseSync): void {
     db.exec("ALTER TABLE oauth_identities ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0");
     db.exec("UPDATE oauth_identities SET created_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000 WHERE created_at = 0");
   }
+  const lifecycleColumns = [
+    "last_successful_signin_at",
+    "deactivated_at",
+    "inactivity_warning_reserved_at",
+    "inactivity_warning_sent_at",
+    "deletion_due_at",
+  ];
+  const presentColumns = new Set(
+    (db.prepare("PRAGMA table_info(users)").all() as Array<{ name: string }>).map((column) => column.name),
+  );
+  for (const column of lifecycleColumns) {
+    if (!presentColumns.has(column)) db.exec(`ALTER TABLE users ADD COLUMN ${column} INTEGER`);
+  }
+  if (!presentColumns.has("last_successful_signin_at")) {
+    db.exec(
+      "UPDATE users SET last_successful_signin_at = (SELECT MAX(created_at) FROM sessions WHERE sessions.user_id = users.id)",
+    );
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_users_inactivity
+      ON users(status, deactivated_at, last_successful_signin_at);
+    CREATE INDEX IF NOT EXISTS idx_users_deletion_due
+      ON users(deletion_due_at) WHERE deletion_due_at IS NOT NULL;
+  `);
 }

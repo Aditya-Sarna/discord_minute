@@ -84,10 +84,10 @@ export function reloadConfig(): MinuteConfig {
   return loadConfig();
 }
 
-function idsFor(surface: Surface, slack: string[] | undefined, discord: string[]): string[] {
-  if (surface === "slack" && slack && slack.length) return slack;
-  if (surface === "slack") return [];
-  return discord;
+function idsFor(surface: Surface, slack: string[] | undefined, discord?: string[]): string[] {
+  if (surface === "slack") return slack ?? [];
+  if (surface === "discord") return discord ?? [];
+  return [];
 }
 
 export function playgroundForChannel(surface: Surface, channelId: string): Playground | undefined {
@@ -109,6 +109,7 @@ export function playgroundById(id: string): Playground | undefined {
 
 /** Channel playground, overlaid with a scratch GitHub repo when this run created one. */
 export function playgroundForRun(run: Run): Playground | undefined {
+  if (run.surface === "whatsapp") return undefined;
   const base =
     playgroundForChannel(run.surface, run.channelId) ?? playgroundById(run.playgroundId);
   if (!base) return undefined;

@@ -96,12 +96,61 @@ export function deleteExpiredPendingUsers(db: DatabaseSync, cutoff: number): voi
   db.prepare("DELETE FROM users WHERE status = 'pending' AND created_at < ?").run(cutoff);
 }
 
-/// @brief Checks whether a normalized email belongs to an active or pending account.
+/// @brief Looks up an account by its normalized email address.
 /// @param db Open SQLite database handle.
 /// @param email Lowercase normalized email address.
-/// @return True when a user row has this email.
-export function emailExists(db: DatabaseSync, email: string): boolean {
-  return Boolean(db.prepare("SELECT 1 FROM users WHERE email = ?").get(email));
+/// @return AuthUser when the address is registered, otherwise undefined.
+export function findUserByEmail(db: DatabaseSync, email: string): AuthUser | undefined {
+  const row = db
+    .prepare(
+      "SELECT id, username, email, email_verified_at, status, created_at, updated_at FROM users WHERE email = ?",
+    )
+    .get(email) as UserSqlRow | undefined;
+  return row ? mapUser(row) : undefined;
+}
+
+/// @brief Replaces pending signup credentials and invalidates older signup challenges after email delivery.
+/// @param db Open SQLite database handle. The caller must run this inside a transaction.
+/// @param userId Pending account identifier.
+/// @param passwordHash Newly computed Argon2id password hash.
+/// @param now Current epoch timestamp in milliseconds.
+/// @param newChallengeId Newly issued challenge to keep usable.
+/// @return True when the account still exists and the retry can complete.
+export function replacePendingUserPassword(
+  db: DatabaseSync,
+  userId: string,
+  passwordHash: string,
+  now: number,
+  newChallengeId: string,
+): boolean {
+  const user = db
+    .prepare("SELECT status FROM users WHERE id = ?")
+    .get(userId) as { status: "pending" | "active" } | undefined;
+  if (!user) return false;
+
+  // If another request verified an older code while this email was being sent,
+  // keep the new code usable for session creation but do not change active credentials.
+  if (user.status === "pending") {
+    const updated = db
+      .prepare(
+        `UPDATE credentials
+         SET password_hash = ?
+         WHERE user_id = ?
+           AND EXISTS (SELECT 1 FROM users WHERE id = ? AND status = 'pending')`,
+      )
+      .run(passwordHash, userId, userId);
+    if (updated.changes !== 1) return false;
+  }
+
+  db.prepare(
+    `UPDATE otp_challenges
+     SET consumed_at = ?
+     WHERE user_id = ?
+       AND purpose = 'signup'
+       AND consumed_at IS NULL
+       AND id <> ?`,
+  ).run(now, userId, newChallengeId);
+  return true;
 }
 
 /// @brief Looks up a user by unique id.

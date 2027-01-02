@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 
 /// @brief Allowed OTP challenge purposes.
-export type OtpPurpose = "signup" | "login";
+export type OtpPurpose = "signup" | "login" | "reset" | "delete";
 
 /// @brief Persisted OTP challenge record.
 export type OtpChallenge = {

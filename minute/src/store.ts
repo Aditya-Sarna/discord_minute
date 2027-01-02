@@ -9,9 +9,9 @@ export function newRunId(): string {
   return `minute-${stamp}-${randomBytes(3).toString("hex")}`;
 }
 
-export function saveRun(run: Run): Run {
+export function saveRun(run: Run, db = getDb()): Run {
   run.updatedAt = new Date().toISOString();
-  getDb()
+  db
     .prepare(
       `INSERT INTO runs (id, status, surface, thread_id, pr_number, playground_id, data, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -84,20 +84,20 @@ export function claimRun(id: string, from: RunStatus, to: RunStatus): Run | unde
 }
 
 export function handedOffRuns(): Run[] {
-  const rows = getDb().prepare("SELECT data FROM runs WHERE status = 'handed_off'").all() as { data: string }[];
+  const rows = getDb().prepare("SELECT data FROM runs WHERE status = 'handed_off' AND surface <> 'whatsapp'").all() as { data: string }[];
   return rows.map((r) => JSON.parse(r.data) as Run);
 }
 
 export function runByPrNumber(prNumber: number): Run | undefined {
   const row = getDb()
-    .prepare("SELECT data FROM runs WHERE pr_number = ? ORDER BY updated_at DESC LIMIT 1")
+    .prepare("SELECT data FROM runs WHERE pr_number = ? AND surface <> 'whatsapp' ORDER BY updated_at DESC LIMIT 1")
     .get(prNumber) as { data: string } | undefined;
   return parse(row);
 }
 
 export function recentRuns(limit = 40): Run[] {
   const rows = getDb()
-    .prepare("SELECT data FROM runs ORDER BY updated_at DESC LIMIT ?")
+    .prepare("SELECT data FROM runs WHERE surface <> 'whatsapp' ORDER BY updated_at DESC LIMIT ?")
     .all(limit) as { data: string }[];
   return rows.map((r) => JSON.parse(r.data) as Run);
 }

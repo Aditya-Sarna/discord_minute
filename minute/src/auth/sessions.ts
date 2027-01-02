@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { AuthError } from "./errors.js";
+import { revokeExpiredSessionsForUser } from "./session-writes.js";
 import { withDbTransaction } from "./tx.js";
 import type { AuthUser } from "./users.js";
 
@@ -25,6 +26,8 @@ export type CreateSessionInput = {
   maxDevices: number;
   limitMode: "evict_oldest" | "block";
   now: number;
+  idleTimeoutMs: number;
+  maxSessionMs: number;
 };
 
 /// @brief Result of creating a session, including any evicted oldest session.
@@ -52,13 +55,16 @@ function mapSession(row: SessionSqlRow): AuthSession {
   };
 }
 
-/// @brief Atomically replaces any same-device session, enforces device limits, and inserts a session.
+/// @brief Atomically ends expired sessions, replaces any same-device session, enforces device limits, and inserts a session.
+///
+/// Sessions past the idle limit or the maximum age are revoked first, so they never count toward the limit.
 /// @param db Open SQLite database handle.
 /// @param input Session creation parameters and device limit policy.
 /// @return Created session and optionally evicted oldest session.
 /// @throws AuthError with code DEVICE_LIMIT_REACHED when limitMode is "block" and limit is reached.
 export function createSessionWithDeviceLimit(db: DatabaseSync, input: CreateSessionInput): CreateSessionResult {
   return withDbTransaction(db, () => {
+    revokeExpiredSessionsForUser(db, input.userId, input.now, input);
     db.prepare(
       "UPDATE sessions SET revoked_at = ?, revoked_reason = 'replaced' WHERE user_id = ? AND device_id = ? AND revoked_at IS NULL",
     ).run(input.now, input.userId, input.deviceId);

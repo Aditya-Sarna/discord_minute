@@ -20,9 +20,9 @@ let stopping = false;
 let inflight = 0;
 let timer: ReturnType<typeof setInterval> | undefined;
 
-export function enqueue(type: JobType, runId: string, payload: unknown = {}, delayMs = 0): string {
+export function enqueue(type: JobType, runId: string, payload: unknown = {}, delayMs = 0, db = getDb()): string {
   const id = `job-${randomBytes(6).toString("hex")}`;
-  getDb()
+  db
     .prepare(
       `INSERT INTO jobs (id, type, run_id, payload, status, attempts, available_at, created_at)
        VALUES (?, ?, ?, ?, 'queued', 0, ?, ?)`,
@@ -37,6 +37,7 @@ function pick(): Job | undefined {
     .prepare(
       `SELECT id, type, run_id, payload, status, attempts FROM jobs
        WHERE status = 'queued' AND available_at <= ?
+         AND NOT EXISTS (SELECT 1 FROM runs WHERE runs.id = jobs.run_id AND runs.surface = 'whatsapp')
        ORDER BY created_at ASC LIMIT 1`,
     )
     .get(Date.now()) as
@@ -115,7 +116,8 @@ export async function stopWorker(waitMs = 15_000) {
 
 export function recoverStuckJobs() {
   getDb()
-    .prepare("UPDATE jobs SET status = 'queued', available_at = ? WHERE status = 'running'")
+    .prepare(`UPDATE jobs SET status = 'queued', available_at = ? WHERE status = 'running'
+      AND NOT EXISTS (SELECT 1 FROM runs WHERE runs.id = jobs.run_id AND runs.surface = 'whatsapp')`)
     .run(Date.now());
 }
 

@@ -36,6 +36,14 @@ export const loginSchema = z.object({
 /// @brief Validated login request payload.
 export type LoginInput = z.infer<typeof loginSchema>;
 
+/// @brief Request body schema for requesting account deletion.
+export const deleteAccountRequestSchema = z.object({
+  currentPassword: z.string().min(1, "Current password is required."),
+});
+
+/// @brief Validated account deletion re-authentication payload.
+export type DeleteAccountRequestInput = z.infer<typeof deleteAccountRequestSchema>;
+
 /// @brief Request body schema for updating the signed-in user's username.
 export const updateUsernameSchema = z.object({
   username: z.string().trim().min(1, "Username is required."),

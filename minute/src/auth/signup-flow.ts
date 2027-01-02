@@ -13,7 +13,8 @@ import {
   createPendingUserWithCredential,
   deleteExpiredPendingUsers,
   deletePendingUser,
-  emailExists,
+  findUserByEmail,
+  replacePendingUserPassword,
   type AuthUser,
 } from "./users.js";
 import { generateDefaultUsername } from "./username.js";
@@ -52,7 +53,25 @@ function insertPendingUser(
   return createPendingUserWithCredential(deps.db, { id: userId, email, passwordHash, now });
 }
 
-/// @brief Creates a pending user, stores Argon2id credentials, and emails a signup OTP code.
+async function respondToExistingSignup(
+  deps: AuthDeps,
+  email: string,
+): Promise<ChallengeIssued> {
+  const message =
+    "A signup was requested for this address. If this was you, use your existing account or contact support.";
+  await deps.emailSender.send(
+    email,
+    "Minute signup request",
+    message,
+    `<p>${message}</p>`,
+  );
+  return {
+    challengeId: deps.randomBytes(24).toString("base64url"),
+    expiresAt: deps.now() + deps.config.otpTtlMinutes * 60_000,
+  };
+}
+
+/// @brief Creates or refreshes a pending signup, stores Argon2id credentials, and emails a signup OTP code.
 /// @param deps Injected authentication dependencies.
 /// @param input Validated signup request payload.
 /// @param requestId Request correlation identifier for structured logs.
@@ -71,9 +90,42 @@ export async function signupWithEmailPassword(
   assertPasswordRules(input.password);
   await checkPasswordBreach(deps, input.password, requestId);
 
-  if (emailExists(deps.db, email)) {
-    await deps.emailSender.send(email, "Minute signup request", "A signup was requested for this address. If this was you, use your existing account or contact support.", "<p>A signup was requested for this address. If this was you, use your existing account or contact support.</p>");
-    return { challengeId: deps.randomBytes(24).toString("base64url"), expiresAt: deps.now() + deps.config.otpTtlMinutes * 60_000 };
+  const existingUser = findUserByEmail(deps.db, email);
+  if (existingUser?.status === "active") {
+    return respondToExistingSignup(deps, email);
+  }
+
+  if (existingUser?.status === "pending") {
+    const passwordHash = await hashPassword(input.password);
+    try {
+      return await issueOtpChallenge(
+        deps,
+        existingUser.id,
+        existingUser.email,
+        "signup",
+        requestId,
+        deps.config.otpMaxAttempts,
+        (newChallengeId) => {
+          const updated = replacePendingUserPassword(
+            deps.db,
+            existingUser.id,
+            passwordHash,
+            deps.now(),
+            newChallengeId,
+          );
+          if (!updated) {
+            throw new AuthError("EMAIL_TAKEN", "An account with this email already exists.");
+          }
+        },
+      );
+    } catch (err: unknown) {
+      // Another request may have verified this address while this retry was being prepared.
+      // Preserve the same privacy response used for every already-active account.
+      if (err instanceof AuthError && err.code === "EMAIL_TAKEN") {
+        return respondToExistingSignup(deps, email);
+      }
+      throw err;
+    }
   }
 
   const passwordHash = await hashPassword(input.password);
@@ -82,8 +134,7 @@ export async function signupWithEmailPassword(
     user = insertPendingUser(deps, email, passwordHash);
   } catch (err: unknown) {
     if (err instanceof AuthError && err.code === "EMAIL_TAKEN") {
-      await deps.emailSender.send(email, "Minute signup request", "A signup was requested for this address. If this was you, use your existing account or contact support.", "<p>A signup was requested for this address. If this was you, use your existing account or contact support.</p>");
-      return { challengeId: deps.randomBytes(24).toString("base64url"), expiresAt: deps.now() + deps.config.otpTtlMinutes * 60_000 };
+      return respondToExistingSignup(deps, email);
     }
     throw err;
   }

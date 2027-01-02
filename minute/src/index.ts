@@ -3,6 +3,8 @@ import { webcrypto } from "node:crypto";
 import Fastify, { type FastifyRequest } from "fastify";
 import { loadConfig } from "./config.js";
 import { openDb, closeDb } from "./db.js";
+import { recoverInterruptedSends } from "./whatsapp/outbox.js";
+import { registerWhatsAppWebhook } from "./whatsapp/webhook.js";
 import { log } from "./logger.js";
 import { connectSlack, slackStatus } from "./slack-app.js";
 import { startGithubWatch, stopGithubWatch } from "./github-watch.js";
@@ -66,7 +68,8 @@ function allowInternal(req: FastifyRequest): boolean {
 
 async function main() {
   bootEnv();
-  openDb();
+  const db = openDb();
+  recoverInterruptedSends(db);
   recoverStuckJobs();
   loadConfig();
 
@@ -147,6 +150,7 @@ async function main() {
     if (!allowInternal(req)) return reply.code(401).send({ ok: false });
     return runsPayload();
   });
+  registerWhatsAppWebhook(http, db);
   registerGithubWebhook(http);
   await http.register(authPlugin);
 
