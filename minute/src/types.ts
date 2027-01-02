@@ -43,6 +43,8 @@ export type Run = {
     file?: string;
     summary: string;
   };
+  /** Where an unfinished undo is moving the branch. */
+  undoTo?: string;
   attachmentNotes?: string[];
   pendingAttachments?: Attachment[];
   kind?: "tweak" | "scratch" | "ask";

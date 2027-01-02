@@ -9,10 +9,10 @@ import {
   ensureAskWorkspace,
   ensureWorkspace,
   commitAll,
+  findUndo,
   pushBranch,
-  pushMinuteBranch,
+  pushUndo,
   pruneWorkspace,
-  revertLastMinuteCommit,
   worktreeDirty,
 } from "./git.js";
 import { commentProof, createScratchRepo, inspectGithubRepo, openPr, prBody, titleFromChange, updatePr } from "./github.js";
@@ -222,12 +222,21 @@ export async function startRun(opts: {
   }
 }
 
+const undoing = new Set<string>();
+
+/** Ends an undo. False if the run was cancelled or handed off meanwhile, so that it stays that way. */
+function backToProof(id: string): boolean {
+  return Boolean(claimRun(id, "working", "proof")) || getRun(id)?.status === "proof";
+}
+
 export async function iterateRun(opts: {
   run: Run;
   text: string;
   attachments?: Attachment[];
   chat: ChatAdapter;
 }): Promise<void> {
+  // Two undos at once would share one workspace. The run stays in working until the first is done.
+  if (undoing.has(opts.run.id) && parseUndo(opts.text)) return;
   const current = getRun(opts.run.id) ?? opts.run;
   const claimed =
     current.status === "working" ? current : claimRun(opts.run.id, "proof", "working");
@@ -236,7 +245,18 @@ export async function iterateRun(opts: {
   if (!playground) return;
 
   if (claimed.kind !== "ask" && parseUndo(opts.text)) {
-    await executeUndo(claimed, playground, opts.chat);
+    let refusal: string | undefined;
+    undoing.add(claimed.id);
+    try {
+      refusal = await executeUndo(claimed, playground, opts.chat);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      log.error({ err, runId: claimed.id }, "undo failed");
+      refusal = `Couldn’t undo that: ${stakeholderError(message)}. Try again, or cancel.`;
+    } finally {
+      undoing.delete(claimed.id);
+    }
+    if (refusal && backToProof(claimed.id)) await opts.chat.postRefuse(refusal);
     return;
   }
   if (claimed.kind !== "ask" && parseShowMobile(opts.text)) {
@@ -646,7 +666,8 @@ async function executeMobile(run: Run, playground: Playground, chat: ChatAdapter
   saveRun(run);
 }
 
-async function executeUndo(run: Run, playground: Playground, chat: ChatAdapter) {
+/** Returns the reply when there is nothing to undo. */
+async function executeUndo(run: Run, playground: Playground, chat: ChatAdapter): Promise<string | undefined> {
   await status(run, chat, "Undoing the last tweak…");
   const dir = await ensureWorkspace({
     runId: run.id,
@@ -656,14 +677,14 @@ async function executeUndo(run: Run, playground: Playground, chat: ChatAdapter) 
   });
   run.workspaceDir = dir;
   saveRun(run);
-  const ok = await revertLastMinuteCommit(dir);
-  if (!ok) {
-    run.status = "proof";
-    saveRun(run);
-    await chat.postRefuse("Nothing to undo — this is the first version.");
-    return;
-  }
+  const undo = await findUndo(dir, run.branch, playground.github.defaultBranch, run.undoTo);
+  if (!undo) return "Nothing to undo — this is the first version.";
+  // Saved before the push. If anything after it is interrupted, trying again finishes this undo.
+  run.undoTo = undo.to;
+  saveRun(run);
   await status(run, chat, "Taking a photo of the prior state…");
+  // Push before the photo, so a failed undo has changed nothing.
+  await pushUndo(dir, run.branch, undo);
   const after = await captureAfter({
     runId: run.id,
     playground,
@@ -677,8 +698,15 @@ async function executeUndo(run: Run, playground: Playground, chat: ChatAdapter) 
     copyFileSync(after.path, join(destDir, `${run.id}-after.png`));
     if (after.phonePath) copyFileSync(after.phonePath, join(destDir, `${run.id}-after-phone.png`));
   }
-  await pushMinuteBranch(dir, run.branch, true);
   const diff = await diffFromDefault(dir, playground.github.defaultBranch);
+  const proof: Proof = {
+    caption: "Undid the last tweak",
+    route: playground.preview.defaultRoute || "/",
+    filesChanged: [],
+    afterPath: after.path,
+    phonePath: after.phonePath,
+    skippedReason: after.skippedReason,
+  };
   run.lastProofPath = after.path;
   run.lastPhonePath = after.phonePath;
   run.lastSummary = "undid last tweak";
@@ -686,37 +714,21 @@ async function executeUndo(run: Run, playground: Playground, chat: ChatAdapter) 
   run.lastVisualOp = undefined;
   saveRun(run);
   if (run.prNumber) {
-    await updatePr(playground, run.prNumber, {
-      title: titleFromChange("undid last tweak"),
-      body: prBody({
-        playground,
-        run,
-        summary: "Undid the last tweak.",
-        proof: {
-          caption: "Undid the last tweak",
-          route: playground.preview.defaultRoute || "/",
-          filesChanged: [],
-          afterPath: after.path,
-          phonePath: after.phonePath,
-          skippedReason: after.skippedReason,
-        },
-        signedOff: false,
-        diff,
-      }),
-    });
+    try {
+      await updatePr(playground, run.prNumber, {
+        title: titleFromChange("undid last tweak"),
+        body: prBody({ playground, run, summary: "Undid the last tweak.", proof, signedOff: false, diff }),
+      });
+    } catch (err) {
+      log.warn({ err, runId: run.id }, "PR text not updated after undo");
+    }
   }
-  run.status = "proof";
-  saveRun(run);
-  run.lastProofMessageId = await chat.postProof(
-    {
-      caption: "Undid the last tweak",
-      route: playground.preview.defaultRoute || "/",
-      filesChanged: [],
-      afterPath: after.path,
-      phonePath: after.phonePath,
-      skippedReason: after.skippedReason,
-    },
-    run,
-  );
-  saveRun(run);
+  try {
+    run.lastProofMessageId = await chat.postProof(proof, run);
+  } catch (err) {
+    log.error({ err, runId: run.id }, "undo proof not posted");
+    await chat.postRefuse("Undid the last tweak, but I couldn’t post the photo.").catch(() => {});
+  }
+  // `undoTo` goes in the same step as the return to proof, so no other reply can pick it up.
+  if (backToProof(run.id)) saveRun({ ...run, status: "proof", undoTo: undefined });
 }
